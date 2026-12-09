@@ -27,11 +27,13 @@ interface QaReportPanelProps {
   isAiLoading: boolean;
   aiError: string | null;
   hasApiKey: boolean;
+  isAiEnabled?: boolean;
   highlightedSegmentId: string | null;
   onSelectIssue: (issue: QaIssue) => void;
   onFocusSegment: (segmentId: string) => void;
   onApplyFix: (issue: QaIssue, customFix?: string) => void;
   onOpenSettings: () => void;
+  onEnableAi?: () => void;
   embedded?: boolean;
 }
 
@@ -73,11 +75,13 @@ export function QaReportPanel({
   isAiLoading,
   aiError,
   hasApiKey,
+  isAiEnabled = true,
   highlightedSegmentId,
   onSelectIssue,
   onFocusSegment,
   onApplyFix,
   onOpenSettings,
+  onEnableAi,
   embedded = false,
 }: QaReportPanelProps) {
   const [severityFilter, setSeverityFilter] = useState<'all' | Severity>('all');
@@ -312,6 +316,30 @@ export function QaReportPanel({
                   API Ayarlarını Kontrol Et
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Hint when QA ran with Gemini AI paused */}
+        {hasRunQa && hasApiKey && !isAiEnabled && !isAiLoading && (
+          <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+            <div className="flex items-start gap-2">
+              <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <p className="leading-relaxed text-amber-200/90">
+                Gemini AI denetimi geçici olarak kapalı. Semantik analiz için{' '}
+                {onEnableAi ? (
+                  <button
+                    type="button"
+                    onClick={onEnableAi}
+                    className="font-semibold text-amber-100 underline underline-offset-2 hover:text-white"
+                  >
+                    Gemini AI&apos;ı açın
+                  </button>
+                ) : (
+                  'üst çubuktan Gemini AI butonunu açın'
+                )}
+                .
+              </p>
             </div>
           </div>
         )}

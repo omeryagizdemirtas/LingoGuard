@@ -1,4 +1,9 @@
-import type { GlossaryInvalidLine, GlossaryParseResult, GlossaryTerm } from '../types/qa';
+import type {
+  GlossaryInvalidLine,
+  GlossaryParseResult,
+  GlossaryTerm,
+  Project,
+} from '../types/qa';
 
 export function parseGlossaryText(rawText: string): GlossaryParseResult {
   const lines = rawText.split(/\r?\n/);
@@ -29,9 +34,29 @@ export function parseGlossaryText(rawText: string): GlossaryParseResult {
       id: `term-${idx + 1}`,
       source,
       target,
+      domain: 'Genel',
+      forbidden: false,
       lineNumber: idx + 1,
     });
   });
 
   return { terms, invalidLines };
+}
+
+export function serializeGlossaryToText(terms: GlossaryTerm[]): string {
+  return terms
+    .filter((t) => !t.forbidden && t.source.trim() && t.target.trim())
+    .map((t) => `${t.source} = ${t.target}`)
+    .join('\n');
+}
+
+/**
+ * Resolves a project's active termbase with full backwards compatibility
+ * for older projects that only stored plain `glossaryText`.
+ */
+export function resolveProjectGlossary(project: Project): GlossaryTerm[] {
+  if (Array.isArray(project.glossaryEntries)) {
+    return project.glossaryEntries;
+  }
+  return parseGlossaryText(project.glossaryText).terms;
 }

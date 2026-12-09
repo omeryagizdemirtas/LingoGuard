@@ -75,7 +75,9 @@ export function maskTagsForNumberCheck(text: string): string {
  */
 export function computeSubtitleMetrics(
   text: string,
-  durationSec: number
+  durationSec: number,
+  maxCps = 20,
+  maxLineLengthLimit = 42
 ): SubtitleMetrics {
   const safeDuration = Math.max(durationSec, 0.1);
   // Remove HTML subtitle tags before measuring visible characters
@@ -93,7 +95,7 @@ export function computeSubtitleMetrics(
     cps,
     lineLengths,
     maxLineLength,
-    cpsExceeded: cps > 20,
-    lineLengthExceeded: maxLineLength > 42,
+    cpsExceeded: cps > maxCps,
+    lineLengthExceeded: maxLineLength > maxLineLengthLimit,
   };
 }

@@ -4,11 +4,48 @@ export type Severity = 'critical' | 'warning' | 'suggestion';
 
 export type IssueEngine = 'deterministic' | 'ai';
 
+export type LanguageCode = 'EN' | 'TR' | 'JA' | 'DE' | 'FR' | 'ES';
+
+export interface LanguageOption {
+  code: LanguageCode;
+  label: string;
+  iso: string;
+}
+
+export const LANGUAGE_OPTIONS: LanguageOption[] = [
+  { code: 'EN', label: 'İngilizce (EN)', iso: 'en-US' },
+  { code: 'TR', label: 'Türkçe (TR)', iso: 'tr-TR' },
+  { code: 'JA', label: 'Japonca (JA)', iso: 'ja-JP' },
+  { code: 'DE', label: 'Almanca (DE)', iso: 'de-DE' },
+  { code: 'FR', label: 'Fransızca (FR)', iso: 'fr-FR' },
+  { code: 'ES', label: 'İspanyolca (ES)', iso: 'es-ES' },
+];
+
+export type TermDomain =
+  | 'Genel'
+  | 'Hukuk'
+  | 'Teknik'
+  | 'Oyun'
+  | 'Akademik'
+  | 'Tıp';
+
+export const TERM_DOMAINS: TermDomain[] = [
+  'Genel',
+  'Hukuk',
+  'Teknik',
+  'Oyun',
+  'Akademik',
+  'Tıp',
+];
+
+export type CurrencyCode = 'TRY' | 'USD' | 'EUR';
+
 export type IssueCategory =
   | 'missing_translation'
   | 'number_date_mismatch'
   | 'length_anomaly'
   | 'glossary_violation'
+  | 'forbidden_term'
   | 'tag_mismatch'
   | 'subtitle_limit'
   | 'source_to_target_inconsistency'
@@ -67,7 +104,10 @@ export interface GlossaryTerm {
   id: string;
   source: string;
   target: string;
-  lineNumber: number;
+  domain: TermDomain;
+  note?: string;
+  forbidden?: boolean;
+  lineNumber?: number;
 }
 
 export interface GlossaryInvalidLine {
@@ -99,14 +139,44 @@ export interface QaIssue {
 export interface GeminiSettings {
   apiKey: string;
   model: string;
+  enabled: boolean;
 }
+
+export interface QaEditorSettings {
+  minLengthRatioPct: number; // default 45 (%)
+  maxLengthRatioPct: number; // default 185 (%)
+  maxSubtitleCps: number; // default 20
+  maxSubtitleLineLength: number; // default 42
+  checkNumbersAndDates: boolean;
+  checkLengthAnomaly: boolean;
+  checkGlossary: boolean;
+  checkTags: boolean;
+  checkInconsistency: boolean;
+  autoSaveToTmOnConfirm: boolean;
+}
+
+export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
+  minLengthRatioPct: 45,
+  maxLengthRatioPct: 185,
+  maxSubtitleCps: 20,
+  maxSubtitleLineLength: 42,
+  checkNumbersAndDates: true,
+  checkLengthAnomaly: true,
+  checkGlossary: true,
+  checkTags: true,
+  checkInconsistency: true,
+  autoSaveToTmOnConfirm: true,
+};
 
 export interface Project {
   id: string;
   name: string;
+  sourceLang?: LanguageCode;
+  targetLang?: LanguageCode;
   sourceText: string;
   targetText: string;
   glossaryText: string;
+  glossaryEntries?: GlossaryTerm[];
   segmentationMode: SegmentationMode;
   confirmedSegmentIds: Record<string, boolean>;
   importedFile?: ImportedFileInfo;
@@ -138,6 +208,7 @@ export const CATEGORY_LABELS: Record<IssueCategory, string> = {
   number_date_mismatch: 'Sayı / Tarih Uyuşmazlığı',
   length_anomaly: 'Uzunluk Anomalisi',
   glossary_violation: 'Terimce İhlali',
+  forbidden_term: 'Yasaklı Terim Kullanımı',
   tag_mismatch: 'Etiket (Tag) Uyuşmazlığı',
   subtitle_limit: 'Altyazı Kısıtı (CPS / Satır)',
   source_to_target_inconsistency: 'Kaynak → Hedef Tutarsızlığı',

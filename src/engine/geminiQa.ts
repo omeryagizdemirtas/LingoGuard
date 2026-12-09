@@ -1,8 +1,10 @@
 import {
   CATEGORY_LABELS,
+  LANGUAGE_OPTIONS,
   type GeminiSettings,
   type GlossaryTerm,
   type IssueCategory,
+  type LanguageCode,
   type QaIssue,
   type Segment,
   type Severity,
@@ -38,7 +40,9 @@ export const AVAILABLE_GEMINI_MODELS = [
 export async function runGeminiQa(
   segments: Segment[],
   glossaryTerms: GlossaryTerm[],
-  settings: GeminiSettings
+  settings: GeminiSettings,
+  sourceLang: LanguageCode = 'EN',
+  targetLang: LanguageCode = 'TR'
 ): Promise<QaIssue[]> {
   const apiKey = settings.apiKey.trim();
   if (!apiKey) {
@@ -53,10 +57,19 @@ export async function runGeminiQa(
     return [];
   }
 
+  const srcLangLabel =
+    LANGUAGE_OPTIONS.find((l) => l.code === sourceLang)?.label ?? sourceLang;
+  const tgtLangLabel =
+    LANGUAGE_OPTIONS.find((l) => l.code === targetLang)?.label ?? targetLang;
+
   const glossaryBlock =
     glossaryTerms.length > 0
-      ? `\nAktif Terimce (Glossary):\n${glossaryTerms
-          .map((t) => `- "${t.source}" => "${t.target}"`)
+      ? `\nAktif Terimce (Termbase):\n${glossaryTerms
+          .map((t) => {
+            const flag = t.forbidden ? '[YASAKLI TERİM — KULLANMAYIN]' : `[${t.domain}]`;
+            const note = t.note ? ` (Not: ${t.note})` : '';
+            return `- ${flag} "${t.source || '*'}" => "${t.target}"${note}`;
+          })
           .join('\n')}\n`
       : '';
 
@@ -71,17 +84,18 @@ export async function runGeminiQa(
   );
 
   const prompt = `Sen uzman bir çeviri kalite kontrol (Translation QA) editörüsün.
-Aşağıdaki kaynak-hedef segment çiftlerini yalnızca şu 3 semantik kategoride titizlikle denetle:
+Çeviri Yönü: Kaynak Dil = ${srcLangLabel} → Hedef Dil = ${tgtLangLabel}.
+Aşağıdaki ${sourceLang} → ${targetLang} segment çiftlerini yalnızca şu 3 semantik kategoride titizlikle denetle:
 
-1. "mistranslation" — Anlam Kayması (Mistranslation): Kaynaktaki anlamın yanlış aktarılması, ters çevrilmesi veya kritik anlam bozulması. (Önem: "critical")
-2. "register_inconsistency" — Üslup/Register Tutarsızlığı: Metin genelinde sen/siz dili, resmi/samimi ton veya hitap biçimi tutarsızlığı. (Önem: "warning")
-3. "unnatural_phrasing" — Çeviri Kokusu (Unnatural Phrasing): Hedef dilde doğal olmayan, kaynak dilin söz dizimine aşırı bağlı veya yapay ifadeler. (Önem: "suggestion")
+1. "mistranslation" — Anlam Kayması (Mistranslation): Kaynaktaki (${srcLangLabel}) anlamın hedef dilde (${tgtLangLabel}) yanlış aktarılması, ters çevrilmesi veya kritik anlam bozulması. (Önem: "critical")
+2. "register_inconsistency" — Üslup/Register Tutarsızlığı: Hedef dilde (${tgtLangLabel}) resmi/samimi ton, hitap biçimi veya üslup tutarsızlığı. (Önem: "warning")
+3. "unnatural_phrasing" — Çeviri Kokusu (Unnatural Phrasing): Hedef dilde (${tgtLangLabel}) doğal olmayan, kaynak dilin söz dizimine aşırı bağlı veya yapay ifadeler. (Önem: "suggestion")
 
 Kurallar:
 - Yalnızca gerçek, somut hataları raporla; sorunsuz segmentler için hata uydurma.
 - Sayı/tarih veya boş çeviri gibi saf kural hatalarını tekrar raporlamana gerek yok; semantik kaliteye odaklan.
 - Tüm "title" ve "description" alanlarını açık ve profesyonel Türkçe ile yaz.
-- Her hata için "suggestedFix" alanına o segmentin DÜZELTİLMİŞ TAM HEDEF METNİNİ yaz (kısmi parça değil, hedef segmentin tamamı).
+- Her hata için "suggestedFix" alanına o segmentin hedef dildeki (${tgtLangLabel}) DÜZELTİLMİŞ TAM HEDEF METNİNİ yaz.
 ${glossaryBlock}
 Denetlenecek Segmentler:
 ${segmentsJson}`;

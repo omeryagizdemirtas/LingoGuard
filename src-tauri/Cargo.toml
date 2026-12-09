@@ -1,6 +1,6 @@
 [package]
 name = "lingoguard"
-version = "0.4.0"
+version = "0.5.1"
 description = "LingoGuard — Çeviri Kalite Kontrol (Translation QA) Masaüstü Uygulaması"
 authors = ["LingoGuard"]
 license = ""

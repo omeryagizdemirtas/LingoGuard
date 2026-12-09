@@ -11,7 +11,12 @@ interface HighlightedSourceTextProps {
 
 type RenderPart =
   | { type: 'text'; content: string }
-  | { type: 'term'; content: string; term: GlossaryTerm }
+  | {
+      type: 'term';
+      content: string;
+      term: GlossaryTerm;
+      forbiddenAlternatives: string[];
+    }
   | { type: 'tag'; content: string; kind: TagMatch['kind'] };
 
 function escapeRegex(input: string): string {
@@ -41,23 +46,36 @@ function splitGlossaryTerms(
     return plainText ? [{ type: 'text', content: plainText }] : [];
   }
 
-  const sortedTerms = [...glossaryTerms]
-    .filter((t) => t.source.trim().length > 0)
-    .sort((a, b) => b.source.length - a.source.length);
-
-  if (sortedTerms.length === 0) {
+  const withSource = glossaryTerms.filter((t) => t.source.trim().length > 0);
+  if (withSource.length === 0) {
     return [{ type: 'text', content: plainText }];
   }
 
-  const termMap = new Map<string, GlossaryTerm>();
-  for (const term of sortedTerms) {
+  // Group approved term + any forbidden alternatives sharing the same source term
+  const approvedByKey = new Map<string, GlossaryTerm>();
+  const forbiddenByKey = new Map<string, string[]>();
+  const anyByKey = new Map<string, GlossaryTerm>();
+
+  for (const term of withSource) {
     const key = term.source.trim().toLocaleLowerCase('tr-TR');
-    if (!termMap.has(key)) {
-      termMap.set(key, term);
+    if (term.forbidden) {
+      const list = forbiddenByKey.get(key) ?? [];
+      list.push(term.target);
+      forbiddenByKey.set(key, list);
+      if (!anyByKey.has(key)) anyByKey.set(key, term);
+    } else {
+      if (!approvedByKey.has(key)) approvedByKey.set(key, term);
+      anyByKey.set(key, term);
     }
   }
 
-  const pattern = sortedTerms.map((t) => escapeRegex(t.source.trim())).join('|');
+  const uniqueSources = Array.from(anyByKey.values()).sort(
+    (a, b) => b.source.length - a.source.length
+  );
+
+  const pattern = uniqueSources
+    .map((t) => escapeRegex(t.source.trim()))
+    .join('|');
   const regex = new RegExp(
     `(?<![\\p{L}\\p{N}])(${pattern})(?![\\p{L}\\p{N}])`,
     'giu'
@@ -77,9 +95,15 @@ function splitGlossaryTerms(
       });
     }
 
-    const matchedTerm = termMap.get(matchedText.toLocaleLowerCase('tr-TR'));
-    if (matchedTerm) {
-      parts.push({ type: 'term', content: matchedText, term: matchedTerm });
+    const key = matchedText.toLocaleLowerCase('tr-TR');
+    const chosenTerm = approvedByKey.get(key) ?? anyByKey.get(key);
+    if (chosenTerm) {
+      parts.push({
+        type: 'term',
+        content: matchedText,
+        term: chosenTerm,
+        forbiddenAlternatives: forbiddenByKey.get(key) ?? [],
+      });
     } else {
       parts.push({ type: 'text', content: matchedText });
     }
@@ -152,16 +176,23 @@ export function HighlightedSourceText({
                 <span className="font-mono font-semibold text-cyan-300">
                   {part.content}
                 </span>
-                <span className="ml-1.5 text-slate-400">
-                  • etiket ekle
-                </span>
+                <span className="ml-1.5 text-slate-400">• etiket ekle</span>
               </span>
             </span>
           );
         }
 
         if (part.type === 'term') {
+          const isOnlyForbidden = Boolean(part.term.forbidden);
           const targetTerm = part.term.target;
+          const tooltipTitle = isOnlyForbidden
+            ? `[${part.term.domain}] Yasaklı: ${targetTerm}${
+                part.term.note ? ` — ${part.term.note}` : ''
+              }`
+            : `[${part.term.domain}] ${targetTerm}${
+                part.term.note ? ` — ${part.term.note}` : ''
+              }`;
+
           return (
             <span key={idx} className="group/term relative inline-block">
               <button
@@ -169,21 +200,54 @@ export function HighlightedSourceText({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onInsertTerm(targetTerm);
+                  if (!isOnlyForbidden) {
+                    onInsertTerm(targetTerm);
+                  }
                 }}
-                title={`Terimce: ${targetTerm} (Hedef segmente eklemek için tıklayın)`}
-                className="inline cursor-pointer rounded-sm border-b-2 border-violet-400/90 bg-violet-500/20 px-1 py-0.5 font-medium text-violet-100 transition hover:bg-violet-500/35 hover:text-white"
+                title={tooltipTitle}
+                className={`inline cursor-pointer rounded-sm border-b-2 px-1 py-0.5 font-medium transition ${
+                  isOnlyForbidden
+                    ? 'border-rose-400/90 bg-rose-500/20 text-rose-100 hover:bg-rose-500/35'
+                    : 'border-violet-400/90 bg-violet-500/20 text-violet-100 hover:bg-violet-500/35 hover:text-white'
+                }`}
               >
                 {part.content}
               </button>
 
-              <span className="pointer-events-none invisible absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-lg border border-violet-500/40 bg-[#111827] px-2.5 py-1.5 text-[11px] shadow-xl opacity-0 transition group-hover/term:visible group-hover/term:opacity-100">
-                <span className="font-semibold text-emerald-300">
-                  {targetTerm}
+              {/* Rich MultiTerm Hover Tooltip (Domain + Target + Usage Note + Forbidden warning) */}
+              <span className="pointer-events-none invisible absolute bottom-full left-1/2 z-40 mb-1.5 w-max max-w-[270px] -translate-x-1/2 rounded-xl border border-violet-500/40 bg-[#111827] p-2.5 text-left text-[11px] shadow-2xl opacity-0 transition group-hover/term:visible group-hover/term:opacity-100">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                    {part.term.domain}
+                  </span>
+                  {isOnlyForbidden ? (
+                    <span className="font-semibold text-rose-300">
+                      Yasaklı: {targetTerm}
+                    </span>
+                  ) : (
+                    <span className="font-semibold text-emerald-300">
+                      {targetTerm}
+                    </span>
+                  )}
                 </span>
-                <span className="ml-1.5 text-slate-400">
-                  • eklemek için tıkla
-                </span>
+
+                {part.term.note && (
+                  <span className="mt-1 block whitespace-normal text-[10px] leading-snug text-slate-300">
+                    {part.term.note}
+                  </span>
+                )}
+
+                {!isOnlyForbidden && part.forbiddenAlternatives.length > 0 && (
+                  <span className="mt-1 block whitespace-normal text-[10px] text-rose-300">
+                    Yasaklı: {part.forbiddenAlternatives.join(', ')}
+                  </span>
+                )}
+
+                {!isOnlyForbidden && (
+                  <span className="mt-1 block text-[10px] text-slate-400">
+                    Hedefe eklemek için tıklayın
+                  </span>
+                )}
               </span>
             </span>
           );

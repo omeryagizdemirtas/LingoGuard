@@ -1,6 +1,8 @@
 import {
   CATEGORY_LABELS,
+  DEFAULT_QA_EDITOR_SETTINGS,
   type GlossaryTerm,
+  type QaEditorSettings,
   type QaIssue,
   type Segment,
 } from '../types/qa';
@@ -406,7 +408,8 @@ function formatConflictingSegmentsLabel(indices: number[]): string {
 
 export function runDeterministicQa(
   segments: Segment[],
-  glossaryTerms: GlossaryTerm[]
+  glossaryTerms: GlossaryTerm[],
+  qaSettings: QaEditorSettings = DEFAULT_QA_EDITOR_SETTINGS
 ): QaIssue[] {
   const issues: QaIssue[] = [];
   let issueCounter = 1;
@@ -453,6 +456,7 @@ export function runDeterministicQa(
     if (!src && !tgt) continue;
 
     // 2. Date & Number Mismatch Check
+    if (qaSettings.checkNumbersAndDates) {
     const srcDates = extractDates(src);
     const tgtDates = extractDates(tgt);
 
@@ -580,13 +584,16 @@ export function runDeterministicQa(
         suggestedFix,
       });
     }
+    }
 
     // 3. Length Anomaly Check
-    if (src.length >= 18) {
+    if (qaSettings.checkLengthAnomaly && src.length >= 18) {
       const ratio = tgt.length / src.length;
       const pct = Math.round(ratio * 100);
+      const minRatio = qaSettings.minLengthRatioPct / 100;
+      const maxRatio = qaSettings.maxLengthRatioPct / 100;
 
-      if (ratio < 0.45) {
+      if (ratio < minRatio) {
         issues.push({
           id: nextId(),
           segmentId: segment.id,
@@ -596,9 +603,9 @@ export function runDeterministicQa(
           categoryLabel: CATEGORY_LABELS.length_anomaly,
           severity: 'warning',
           title: 'Hedef metin aşırı kısa',
-          description: `Hedef metin, kaynak metnin yalnızca %${pct}'i uzunluğunda (${tgt.length} / ${src.length} karakter). Atlanmış bilgi veya eksik çeviri olabilir.`,
+          description: `Hedef metin, kaynak metnin yalnızca %${pct}'i uzunluğunda (${tgt.length} / ${src.length} karakter; alt sınır: %${qaSettings.minLengthRatioPct}). Atlanmış bilgi veya eksik çeviri olabilir.`,
         });
-      } else if (ratio > 1.85) {
+      } else if (ratio > maxRatio) {
         issues.push({
           id: nextId(),
           segmentId: segment.id,
@@ -608,15 +615,42 @@ export function runDeterministicQa(
           categoryLabel: CATEGORY_LABELS.length_anomaly,
           severity: 'warning',
           title: 'Hedef metin aşırı uzun',
-          description: `Hedef metin, kaynak metnin %${pct}'i uzunluğunda (${tgt.length} / ${src.length} karakter). Gereksiz ekleme veya tekrar bulunabilir.`,
+          description: `Hedef metin, kaynak metnin %${pct}'i uzunluğunda (${tgt.length} / ${src.length} karakter; üst sınır: %${qaSettings.maxLengthRatioPct}). Gereksiz ekleme veya tekrar bulunabilir.`,
         });
       }
     }
 
-    // 4. Glossary Violation Check
+    // 4. Glossary Violation & Forbidden Term Checks
+    if (qaSettings.checkGlossary)
     for (const term of glossaryTerms) {
-      if (hasSourceTerm(src, term.source) && !hasTargetTerm(tgt, term.target)) {
-        // If the source term was left untranslated verbatim in target, offer a direct one-click replacement
+      // 4a. Forbidden Term Check (Critical!)
+      if (term.forbidden) {
+        const sourceApplies =
+          !term.source.trim() || hasSourceTerm(src, term.source);
+        if (sourceApplies && term.target.trim() && hasTargetTerm(tgt, term.target)) {
+          const noteSuffix = term.note ? ` Not: ${term.note}` : '';
+          issues.push({
+            id: nextId(),
+            segmentId: segment.id,
+            segmentIndex: segment.index,
+            engine: 'deterministic',
+            category: 'forbidden_term',
+            categoryLabel: CATEGORY_LABELS.forbidden_term,
+            severity: 'critical',
+            title: `Yasaklı terim kullanımı: "${term.target}"`,
+            description: `Hedef çeviride [${term.domain}] alanı için yasaklı olarak işaretlenen "${term.target}" ifadesi geçiyor.${noteSuffix}`,
+          });
+        }
+        continue;
+      }
+
+      // 4b. Approved Term Compliance Check
+      if (
+        term.source.trim() &&
+        term.target.trim() &&
+        hasSourceTerm(src, term.source) &&
+        !hasTargetTerm(tgt, term.target)
+      ) {
         let suggestedFix: string | undefined;
         const untranslatedRe = new RegExp(
           `(?<![\\p{L}\\p{N}])${escapeRegex(term.source)}(?![\\p{L}\\p{N}])`,
@@ -626,6 +660,7 @@ export function runDeterministicQa(
           suggestedFix = segment.target.replace(untranslatedRe, term.target);
         }
 
+        const noteSuffix = term.note ? ` (${term.note})` : '';
         issues.push({
           id: nextId(),
           segmentId: segment.id,
@@ -635,13 +670,14 @@ export function runDeterministicQa(
           categoryLabel: CATEGORY_LABELS.glossary_violation,
           severity: 'warning',
           title: `Terimce ihlali: "${term.source}"`,
-          description: `Kaynak metinde "${term.source}" terimi geçiyor; terimceye göre hedefte "${term.target}" karşılığı kullanılmalı ancak bulunamadı.`,
+          description: `Kaynak metinde "${term.source}" terimi geçiyor; [${term.domain}] terimcesine göre hedefte "${term.target}" karşılığı kullanılmalı ancak bulunamadı.${noteSuffix}`,
           suggestedFix,
         });
       }
     }
 
     // 4b. Tag Mismatch Check (Missing / Extra placeholders & inline tags)
+    if (qaSettings.checkTags) {
     const srcTags = extractTags(src);
     const tgtTags = extractTags(tgt);
     if (srcTags.length > 0 || tgtTags.length > 0) {
@@ -691,18 +727,26 @@ export function runDeterministicQa(
         });
       }
     }
+    }
 
-    // 4c. Subtitle (.srt) Constraints Check (CPS > 20 or line length > 42)
+    // 4c. Subtitle (.srt) Constraints Check
     if (segment.meta?.durationSec !== undefined) {
-      const subMetrics = computeSubtitleMetrics(tgt, segment.meta.durationSec);
+      const subMetrics = computeSubtitleMetrics(
+        tgt,
+        segment.meta.durationSec,
+        qaSettings.maxSubtitleCps,
+        qaSettings.maxSubtitleLineLength
+      );
       if (subMetrics.cpsExceeded || subMetrics.lineLengthExceeded) {
         const alerts: string[] = [];
         if (subMetrics.cpsExceeded) {
-          alerts.push(`okuma hızı ${subMetrics.cps} CPS (limit: 20 CPS)`);
+          alerts.push(
+            `okuma hızı ${subMetrics.cps} CPS (limit: ${qaSettings.maxSubtitleCps} CPS)`
+          );
         }
         if (subMetrics.lineLengthExceeded) {
           alerts.push(
-            `en uzun satır ${subMetrics.maxLineLength} karakter (limit: 42 karakter)`
+            `en uzun satır ${subMetrics.maxLineLength} karakter (limit: ${qaSettings.maxSubtitleLineLength} karakter)`
           );
         }
         issues.push({
@@ -721,6 +765,9 @@ export function runDeterministicQa(
   }
 
   // 5. ApSIC Xbench-style Inconsistency Checks (Cross-segment)
+  if (!qaSettings.checkInconsistency) {
+    return issues;
+  }
   const translatedSegments = segments.filter(
     (s) => s.source.trim().length > 0 && s.target.trim().length > 0
   );

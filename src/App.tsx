@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Database, ShieldAlert, Upload } from 'lucide-react';
+import { AnalysisView } from './components/AnalysisView';
 import { GlossaryPanel } from './components/GlossaryPanel';
 import { Header } from './components/Header';
+import { ImportExportView } from './components/ImportExportView';
 import { ProgressBar } from './components/ProgressBar';
 import { ProjectTabs } from './components/ProjectTabs';
 import { QaReportPanel } from './components/QaReportPanel';
-import { SettingsModal } from './components/SettingsModal';
+import type { SettingsTab } from './components/SettingsModal';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar, type NavSection } from './components/Sidebar';
 import { SideBySideEditor } from './components/SideBySideEditor';
+import { TmManagerView } from './components/TmManagerView';
 import { TmPanel } from './components/TmPanel';
 import {
   SAMPLE_GLOSSARY,
+  SAMPLE_GLOSSARY_ENTRIES,
   SAMPLE_SOURCE_TEXT,
   SAMPLE_TARGET_TEXT,
 } from './data/sampleData';
@@ -24,13 +30,18 @@ import {
   searchTmFuzzy,
   upsertTmEntry,
 } from './services/tmService';
-import type {
-  GeminiSettings,
-  Project,
-  QaIssue,
-  SegmentationMode,
-  TmEntry,
-  TmMatch,
+import {
+  DEFAULT_QA_EDITOR_SETTINGS,
+  LANGUAGE_OPTIONS,
+  type GeminiSettings,
+  type GlossaryTerm,
+  type LanguageCode,
+  type Project,
+  type QaEditorSettings,
+  type QaIssue,
+  type SegmentationMode,
+  type TmEntry,
+  type TmMatch,
 } from './types/qa';
 import {
   copyTargetToClipboard,
@@ -42,13 +53,24 @@ import {
   exportOriginalFormat,
   importTranslationFile,
 } from './utils/fileFormats';
-import { parseGlossaryText } from './utils/glossary';
+import {
+  resolveProjectGlossary,
+  serializeGlossaryToText,
+} from './utils/glossary';
 import { buildSegments, reconstructTargetText } from './utils/segmenter';
+import {
+  exportGlossaryAsCsv,
+  exportGlossaryAsTbx,
+  parseGlossaryCsv,
+  parseGlossaryTbx,
+} from './utils/tbxUtils';
 import { downloadTmxFile, parseTmxXml } from './utils/tmxUtils';
 
 const STORAGE_KEYS = {
   apiKey: 'lingoguard_gemini_api_key',
   model: 'lingoguard_gemini_model',
+  aiEnabled: 'lingoguard_gemini_enabled',
+  qaEditorSettings: 'lingoguard_qa_editor_settings',
   legacyGlossary: 'lingoguard_glossary_text',
   projects: 'lingoguard_projects_v2',
   activeProjectId: 'lingoguard_active_project_id',
@@ -68,14 +90,27 @@ const EMPTY_QA_STATE: ProjectQaState = {
   aiError: null,
 };
 
-function createProject(name: string, glossaryText = ''): Project {
+function getLangIso(code: LanguageCode): string {
+  return LANGUAGE_OPTIONS.find((l) => l.code === code)?.iso ?? 'en-US';
+}
+
+function createProject(
+  name: string,
+  glossaryText = '',
+  glossaryEntries?: GlossaryTerm[],
+  sourceLang: LanguageCode = 'EN',
+  targetLang: LanguageCode = 'TR'
+): Project {
   const randomSuffix = Math.random().toString(36).slice(2, 7);
   return {
     id: `proj-${Date.now()}-${randomSuffix}`,
     name,
+    sourceLang,
+    targetLang,
     sourceText: '',
     targetText: '',
     glossaryText,
+    glossaryEntries,
     segmentationMode: 'auto',
     confirmedSegmentIds: {},
     updatedAt: Date.now(),
@@ -84,12 +119,30 @@ function createProject(name: string, glossaryText = ''): Project {
 
 function loadInitialSettings(): GeminiSettings {
   try {
+    const apiKey = localStorage.getItem(STORAGE_KEYS.apiKey) ?? '';
+    const savedEnabled = localStorage.getItem(STORAGE_KEYS.aiEnabled);
+    const enabled =
+      savedEnabled !== null ? savedEnabled === 'true' : Boolean(apiKey.trim());
     return {
-      apiKey: localStorage.getItem(STORAGE_KEYS.apiKey) ?? '',
+      apiKey,
       model: localStorage.getItem(STORAGE_KEYS.model) ?? 'gemini-2.5-flash',
+      enabled,
     };
   } catch {
-    return { apiKey: '', model: 'gemini-2.5-flash' };
+    return { apiKey: '', model: 'gemini-2.5-flash', enabled: false };
+  }
+}
+
+function loadInitialQaEditorSettings(): QaEditorSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.qaEditorSettings);
+    if (!raw) return DEFAULT_QA_EDITOR_SETTINGS;
+    return {
+      ...DEFAULT_QA_EDITOR_SETTINGS,
+      ...(JSON.parse(raw) as Partial<QaEditorSettings>),
+    };
+  } catch {
+    return DEFAULT_QA_EDITOR_SETTINGS;
   }
 }
 
@@ -142,10 +195,16 @@ export default function App() {
     initialState.activeProjectId
   );
 
-  const [isGlossaryOpen, setIsGlossaryOpen] = useState(false);
+  // Navigation & Collapsible Left Sidebar state
+  const [activeSection, setActiveSection] = useState<NavSection>('editor');
+  const [isSidebarExpanded, setIsSidebarExpanded] = useState(false);
+
   const [geminiSettings, setGeminiSettings] =
     useState<GeminiSettings>(loadInitialSettings);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [qaEditorSettings, setQaEditorSettings] = useState<QaEditorSettings>(
+    loadInitialQaEditorSettings
+  );
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('qa-editor');
 
   const [qaByProject, setQaByProject] = useState<
     Record<string, ProjectQaState>
@@ -179,6 +238,8 @@ export default function App() {
     [projects, activeProjectId]
   );
 
+  const sourceLang: LanguageCode = activeProject.sourceLang ?? 'EN';
+  const targetLang: LanguageCode = activeProject.targetLang ?? 'TR';
   const activeQa = qaByProject[activeProject.id] ?? EMPTY_QA_STATE;
 
   const openQaCount = useMemo(
@@ -202,7 +263,6 @@ export default function App() {
       localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(projects));
       localStorage.setItem(STORAGE_KEYS.activeProjectId, activeProjectId);
     } catch {
-      // Fallback: strip large base64 originalPayload if quota is exceeded
       try {
         const trimmed = projects.map((p) =>
           p.importedFile?.format === 'docx'
@@ -246,7 +306,6 @@ export default function App() {
     [activeProject.id]
   );
 
-  // Derived segments: structured segments for imported files, auto-segmented for plain text
   const segments = useMemo(() => {
     if (
       activeProject.importedFile &&
@@ -267,9 +326,20 @@ export default function App() {
     activeProject.segmentationMode,
   ]);
 
-  const parsedGlossary = useMemo(
-    () => parseGlossaryText(activeProject.glossaryText),
-    [activeProject.glossaryText]
+  const glossaryTerms = useMemo(
+    () => resolveProjectGlossary(activeProject),
+    [activeProject]
+  );
+
+  const setProjectGlossaryTerms = useCallback(
+    (nextTerms: GlossaryTerm[]) => {
+      updateActiveProject((p) => ({
+        ...p,
+        glossaryEntries: nextTerms,
+        glossaryText: serializeGlossaryToText(nextTerms),
+      }));
+    },
+    [updateActiveProject]
   );
 
   const activeSegment = useMemo(
@@ -356,6 +426,7 @@ export default function App() {
 
   const saveSegmentToTm = useCallback(
     (segmentId: string) => {
+      if (!qaEditorSettings.autoSaveToTmOnConfirm) return;
       const seg = segments.find((s) => s.id === segmentId);
       if (!seg || !seg.source.trim() || !seg.target.trim()) return;
 
@@ -365,10 +436,146 @@ export default function App() {
         })
         .catch(() => {});
     },
-    [segments, activeProject.name]
+    [segments, activeProject.name, qaEditorSettings.autoSaveToTmOnConfirm]
   );
 
-  // Import .docx / .srt / .json / .xliff / .xlf into current empty project or a new tab
+  // Navigation helpers
+  const handleSelectNavSection = useCallback((section: NavSection) => {
+    if (section === 'settings') {
+      setSettingsTab('qa-editor');
+    }
+    setActiveSection(section);
+  }, []);
+
+  const openSettingsAtTab = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setActiveSection('settings');
+  }, []);
+
+  // Language pair handlers
+  const handleSourceLangChange = useCallback(
+    (lang: LanguageCode) => {
+      updateActiveProject((p) => ({ ...p, sourceLang: lang }));
+    },
+    [updateActiveProject]
+  );
+
+  const handleTargetLangChange = useCallback(
+    (lang: LanguageCode) => {
+      updateActiveProject((p) => ({ ...p, targetLang: lang }));
+    },
+    [updateActiveProject]
+  );
+
+  const handleSwapLanguages = useCallback(() => {
+    updateActiveProject((p) => ({
+      ...p,
+      sourceLang: p.targetLang ?? 'TR',
+      targetLang: p.sourceLang ?? 'EN',
+    }));
+  }, [updateActiveProject]);
+
+  // Termbase (MultiTerm) CRUD & CSV / TBX Import-Export
+  const handleAddTerm = useCallback(
+    (newTerm: Omit<GlossaryTerm, 'id'>) => {
+      const entry: GlossaryTerm = {
+        ...newTerm,
+        id: `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+      setProjectGlossaryTerms([entry, ...glossaryTerms]);
+      showToast(
+        entry.forbidden
+          ? `Yasaklı terim eklendi: "${entry.target}"`
+          : `Terim eklendi: "${entry.source}" → "${entry.target}"`
+      );
+    },
+    [glossaryTerms, setProjectGlossaryTerms, showToast]
+  );
+
+  const handleDeleteTerm = useCallback(
+    (id: string) => {
+      setProjectGlossaryTerms(glossaryTerms.filter((t) => t.id !== id));
+    },
+    [glossaryTerms, setProjectGlossaryTerms]
+  );
+
+  const handleToggleForbiddenTerm = useCallback(
+    (id: string) => {
+      setProjectGlossaryTerms(
+        glossaryTerms.map((t) =>
+          t.id === id ? { ...t, forbidden: !t.forbidden } : t
+        )
+      );
+    },
+    [glossaryTerms, setProjectGlossaryTerms]
+  );
+
+  const handleClearTerms = useCallback(() => {
+    setProjectGlossaryTerms([]);
+  }, [setProjectGlossaryTerms]);
+
+  const handleBulkAddTerms = useCallback(
+    (incoming: GlossaryTerm[]) => {
+      setProjectGlossaryTerms([...incoming, ...glossaryTerms]);
+      showToast(`${incoming.length} terim terimceye eklendi.`);
+    },
+    [glossaryTerms, setProjectGlossaryTerms, showToast]
+  );
+
+  const handleImportGlossaryCsv = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseGlossaryCsv(text);
+        if (parsed.length === 0) {
+          showToast('CSV dosyasında geçerli terim bulunamadı.');
+          return;
+        }
+        setProjectGlossaryTerms([...parsed, ...glossaryTerms]);
+        showToast(`${parsed.length} terim CSV dosyasından içe aktarıldı.`);
+      } catch {
+        showToast('CSV terimce dosyası okunamadı.');
+      }
+    },
+    [glossaryTerms, setProjectGlossaryTerms, showToast]
+  );
+
+  const handleExportGlossaryCsv = useCallback(() => {
+    exportGlossaryAsCsv(activeProject.name, glossaryTerms);
+    showToast(`${glossaryTerms.length} terim (.csv) olarak dışa aktarıldı.`);
+  }, [activeProject.name, glossaryTerms, showToast]);
+
+  const handleImportGlossaryTbx = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseGlossaryTbx(text, getLangIso(sourceLang));
+        if (parsed.length === 0) {
+          showToast('TBX dosyasında geçerli <termEntry> kaydı bulunamadı.');
+          return;
+        }
+        setProjectGlossaryTerms([...parsed, ...glossaryTerms]);
+        showToast(`${parsed.length} terim TBX dosyasından içe aktarıldı.`);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'TBX dosyası içe aktarılamadı.'
+        );
+      }
+    },
+    [sourceLang, glossaryTerms, setProjectGlossaryTerms, showToast]
+  );
+
+  const handleExportGlossaryTbx = useCallback(() => {
+    exportGlossaryAsTbx(
+      activeProject.name,
+      glossaryTerms,
+      getLangIso(sourceLang),
+      getLangIso(targetLang)
+    );
+    showToast(`${glossaryTerms.length} terim (.tbx) olarak dışa aktarıldı.`);
+  }, [activeProject.name, glossaryTerms, sourceLang, targetLang, showToast]);
+
+  // Import .docx / .srt / .json / .xliff / .xlf -> auto-switches to Editor
   const handleImportTranslationFile = useCallback(
     async (file: File) => {
       try {
@@ -391,7 +598,13 @@ export default function App() {
           updateActiveQa(() => EMPTY_QA_STATE);
         } else {
           const newProj: Project = {
-            ...createProject(payload.projectName, activeProject.glossaryText),
+            ...createProject(
+              payload.projectName,
+              activeProject.glossaryText,
+              glossaryTerms,
+              sourceLang,
+              targetLang
+            ),
             sourceText: payload.sourceText,
             targetText: payload.targetText,
             importedFile: payload.importedFile,
@@ -402,6 +615,7 @@ export default function App() {
         }
 
         setHighlightedSegmentId(payload.segments[0]?.id ?? null);
+        setActiveSection('editor');
         showToast(
           `"${payload.projectName}" içe aktarıldı (${payload.segments.length} segment).`
         );
@@ -416,6 +630,9 @@ export default function App() {
       activeProject.sourceText,
       activeProject.targetText,
       activeProject.glossaryText,
+      glossaryTerms,
+      sourceLang,
+      targetLang,
       updateActiveProject,
       updateActiveQa,
       showToast,
@@ -473,11 +690,17 @@ export default function App() {
 
   const handleCreateProject = useCallback(() => {
     const nextNum = projects.length + 1;
-    const newProj = createProject(`Yeni Proje ${nextNum}`);
+    const newProj = createProject(
+      `Yeni Proje ${nextNum}`,
+      '',
+      [],
+      sourceLang,
+      targetLang
+    );
     setProjects((prev) => [...prev, newProj]);
     setActiveProjectId(newProj.id);
     setHighlightedSegmentId(null);
-  }, [projects.length]);
+  }, [projects.length, sourceLang, targetLang]);
 
   const handleRenameProject = useCallback(
     (projectId: string, newName: string) => {
@@ -527,19 +750,45 @@ export default function App() {
         localStorage.removeItem(STORAGE_KEYS.apiKey);
       }
       localStorage.setItem(STORAGE_KEYS.model, next.model);
+      localStorage.setItem(STORAGE_KEYS.aiEnabled, String(next.enabled));
     } catch {
       // ignore storage errors
     }
   }, []);
 
+  const handleSaveQaEditorSettings = useCallback((next: QaEditorSettings) => {
+    setQaEditorSettings(next);
+    try {
+      localStorage.setItem(STORAGE_KEYS.qaEditorSettings, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleGeminiButtonClick = useCallback(() => {
+    if (!geminiSettings.apiKey.trim()) {
+      openSettingsAtTab('ai-api');
+      return;
+    }
+    const nextEnabled = !geminiSettings.enabled;
+    handleSaveSettings({ ...geminiSettings, enabled: nextEnabled });
+    showToast(
+      nextEnabled
+        ? 'Gemini AI denetimi açıldı.'
+        : 'Gemini AI denetimi kapatıldı.'
+    );
+  }, [geminiSettings, openSettingsAtTab, handleSaveSettings, showToast]);
+
   const handleRunQa = useCallback(async () => {
     if (segments.length === 0) return;
 
+    setActiveSection('editor');
     setRightTab('qa');
     const projectIdAtStart = activeProject.id;
     const deterministicIssues = runDeterministicQa(
       segments,
-      parsedGlossary.terms
+      glossaryTerms,
+      qaEditorSettings
     );
 
     setQaByProject((prev) => ({
@@ -551,13 +800,15 @@ export default function App() {
       },
     }));
 
-    if (geminiSettings.apiKey.trim()) {
+    if (geminiSettings.apiKey.trim() && geminiSettings.enabled) {
       setIsAiLoading(true);
       try {
         const aiIssues = await runGeminiQa(
           segments,
-          parsedGlossary.terms,
-          geminiSettings
+          glossaryTerms,
+          geminiSettings,
+          sourceLang,
+          targetLang
         );
         setQaByProject((prev) => ({
           ...prev,
@@ -584,7 +835,15 @@ export default function App() {
         setIsAiLoading(false);
       }
     }
-  }, [activeProject.id, segments, parsedGlossary.terms, geminiSettings]);
+  }, [
+    activeProject.id,
+    segments,
+    glossaryTerms,
+    qaEditorSettings,
+    geminiSettings,
+    sourceLang,
+    targetLang,
+  ]);
 
   const handleSegmentTargetChange = useCallback(
     (segmentId: string, newTarget: string) => {
@@ -620,9 +879,24 @@ export default function App() {
     [activeSegment, handleSegmentTargetChange, showToast]
   );
 
-  // Global keyboard shortcuts: Ctrl+Shift+Enter (QA), F3 (Concordance), Ctrl+1/2/3 (Fuzzy Apply)
+  // Global keyboard shortcuts:
+  // - Ctrl+B: Toggle Collapsible Left Sidebar
+  // - Ctrl+Shift+Enter: Run QA
+  // - F3: Concordance Search in TM
+  // - Ctrl+1/2/3: Apply top 3 Fuzzy TM matches
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'b'
+      ) {
+        e.preventDefault();
+        setIsSidebarExpanded((prev) => !prev);
+        return;
+      }
+
       if (
         (e.ctrlKey || e.metaKey) &&
         e.shiftKey &&
@@ -637,6 +911,7 @@ export default function App() {
       if (e.key === 'F3') {
         e.preventDefault();
         const selected = getSelectedTextAnywhere();
+        setActiveSection('editor');
         setRightTab('tm');
         if (selected) {
           setConcordanceQuery(selected);
@@ -754,12 +1029,14 @@ export default function App() {
         showToast('Dışa aktarılacak TM kaydı yok.');
         return;
       }
-      downloadTmxFile(allEntries);
-      showToast(`${allEntries.length} TM kaydı (.tmx) olarak dışa aktarıldı.`);
+      downloadTmxFile(allEntries, getLangIso(sourceLang), getLangIso(targetLang));
+      showToast(
+        `${allEntries.length} TM kaydı (${sourceLang}→${targetLang} .tmx) olarak dışa aktarıldı.`
+      );
     } catch {
       showToast('TMX dışa aktarma sırasında hata oluştu.');
     }
-  }, [showToast]);
+  }, [sourceLang, targetLang, showToast]);
 
   const handleFocusSegment = useCallback((segmentId: string) => {
     setHighlightedSegmentId(segmentId);
@@ -800,7 +1077,8 @@ export default function App() {
 
       const refreshedDet = runDeterministicQa(
         updatedSegments,
-        parsedGlossary.terms
+        glossaryTerms,
+        qaEditorSettings
       );
 
       updateActiveQa((state) => ({
@@ -854,25 +1132,32 @@ export default function App() {
     [
       segments,
       activeProject.importedFile,
-      parsedGlossary.terms,
+      glossaryTerms,
+      qaEditorSettings,
       updateActiveProject,
       updateActiveQa,
     ]
   );
 
+  // Loading sample automatically switches to Editor
   const handleLoadSample = useCallback(() => {
     updateActiveProject((p) => ({
       ...p,
+      sourceLang: 'EN',
+      targetLang: 'TR',
       importedFile: undefined,
       structuredSegments: undefined,
       sourceText: SAMPLE_SOURCE_TEXT,
       targetText: SAMPLE_TARGET_TEXT,
       glossaryText: SAMPLE_GLOSSARY,
+      glossaryEntries: SAMPLE_GLOSSARY_ENTRIES,
       confirmedSegmentIds: {},
     }));
     updateActiveQa(() => EMPTY_QA_STATE);
     setHighlightedSegmentId(null);
-  }, [updateActiveProject, updateActiveQa]);
+    setActiveSection('editor');
+    showToast('Örnek İngilizce–Türkçe proje yüklendi.');
+  }, [updateActiveProject, updateActiveQa, showToast]);
 
   const handleClearAll = useCallback(() => {
     updateActiveProject((p) => ({
@@ -885,7 +1170,8 @@ export default function App() {
     }));
     updateActiveQa(() => EMPTY_QA_STATE);
     setHighlightedSegmentId(null);
-  }, [updateActiveProject, updateActiveQa]);
+    showToast('Aktif proje metinleri temizlendi.');
+  }, [updateActiveProject, updateActiveQa, showToast]);
 
   // Export handlers
   const handleCopyTarget = useCallback(async () => {
@@ -969,18 +1255,22 @@ export default function App() {
         </div>
       )}
 
+      {/* Simplified Top Bar */}
       <Header
+        sourceLang={sourceLang}
+        targetLang={targetLang}
+        onSourceLangChange={handleSourceLangChange}
+        onTargetLangChange={handleTargetLangChange}
+        onSwapLanguages={handleSwapLanguages}
         hasApiKey={Boolean(geminiSettings.apiKey.trim())}
+        isAiEnabled={geminiSettings.enabled}
         isChecking={isAiLoading}
         hasContent={hasContent}
         hasTargetText={hasTargetText}
         hasQaReport={activeQa.hasRunQa}
         importedFormat={activeProject.importedFile?.format}
         onRunQa={() => void handleRunQa()}
-        onLoadSample={handleLoadSample}
-        onTriggerFileImport={() => fileImportInputRef.current?.click()}
-        onClearAll={handleClearAll}
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        onGeminiButtonClick={handleGeminiButtonClick}
         onCopyTarget={handleCopyTarget}
         onDownloadOriginalFormat={() => void handleDownloadOriginalFormat()}
         onDownloadTxt={handleDownloadTxt}
@@ -988,161 +1278,244 @@ export default function App() {
         onDownloadCsv={handleDownloadCsv}
       />
 
-      {/* Multi-Project Browser-Style Tab Bar */}
-      <ProjectTabs
-        projects={projects}
-        activeProjectId={activeProject.id}
-        onSelectProject={handleSelectProject}
-        onCreateProject={handleCreateProject}
-        onRenameProject={handleRenameProject}
-        onDeleteProject={handleDeleteProject}
-      />
-
-      <main className="mx-auto max-w-[1600px] space-y-4 px-4 py-4 sm:px-6">
-        {/* Thin Translation Progress & Word Count Bar */}
-        <ProgressBar
-          segments={segments}
-          confirmedSegmentIds={activeProject.confirmedSegmentIds}
+      {/* App Shell: Collapsible Left Sidebar + Workspace Column */}
+      <div className="flex min-h-[calc(100vh-61px)]">
+        <Sidebar
+          activeSection={activeSection}
+          onSelectSection={handleSelectNavSection}
+          isExpanded={isSidebarExpanded}
+          onToggleExpand={() => setIsSidebarExpanded((prev) => !prev)}
+          glossaryCount={glossaryTerms.length}
+          tmCount={tmCount}
+          segmentCount={segments.length}
         />
 
-        {/* Collapsible Project-Specific Glossary Panel */}
-        <GlossaryPanel
-          isOpen={isGlossaryOpen}
-          onToggle={() => setIsGlossaryOpen((prev) => !prev)}
-          rawText={activeProject.glossaryText}
-          onChange={(val) =>
-            updateActiveProject((p) => ({ ...p, glossaryText: val }))
-          }
-          parsed={parsedGlossary}
-        />
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Multi-Project Tabs stay accessible across project views */}
+          <ProjectTabs
+            projects={projects}
+            activeProjectId={activeProject.id}
+            onSelectProject={handleSelectProject}
+            onCreateProject={handleCreateProject}
+            onRenameProject={handleRenameProject}
+            onDeleteProject={handleDeleteProject}
+          />
 
-        {/* Main 2-Column CAT + QA / TM Workspace */}
-        <div className="grid items-start gap-5 lg:grid-cols-12">
-          <div className="lg:col-span-8">
-            <SideBySideEditor
-              sourceText={activeProject.sourceText}
-              targetText={activeProject.targetText}
-              onSourceChange={(val) =>
-                updateActiveProject((p) => ({ ...p, sourceText: val }))
-              }
-              onTargetChange={(val) =>
-                updateActiveProject((p) => ({ ...p, targetText: val }))
-              }
-              segmentationMode={activeProject.segmentationMode}
-              onSegmentationModeChange={(mode: SegmentationMode) =>
-                updateActiveProject((p) => ({ ...p, segmentationMode: mode }))
-              }
-              importedFile={activeProject.importedFile}
-              segments={segments}
-              glossaryTerms={parsedGlossary.terms}
-              confirmedSegmentIds={activeProject.confirmedSegmentIds}
-              onToggleConfirmSegment={handleToggleConfirmSegment}
-              onConfirmSegment={handleConfirmSegment}
-              onSegmentTargetChange={handleSegmentTargetChange}
-              issues={activeQa.issues}
-              highlightedSegmentId={highlightedSegmentId}
-              highlightToken={highlightToken}
-              onSelectSegment={setHighlightedSegmentId}
-              onLoadSample={handleLoadSample}
-              onTriggerFileImport={() => fileImportInputRef.current?.click()}
-            />
-          </div>
-
-          {/* Sticky Right Tabbed Sidebar: Hata Raporu | Çeviri Belleği (TM) */}
-          <div className="lg:col-span-4">
-            <aside className="flex flex-col overflow-hidden rounded-xl border border-slate-800/90 bg-[#111827]/90 lg:sticky lg:top-[76px] lg:max-h-[calc(100vh-96px)]">
-              <div
-                className="grid grid-cols-2 border-b border-slate-800/90 bg-[#0D1322] p-1"
-                role="tablist"
-                aria-label="Sağ panel sekmeleri"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === 'qa'}
-                  onClick={() => setRightTab('qa')}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
-                    rightTab === 'qa'
-                      ? 'bg-[#111827] text-slate-100 shadow-sm ring-1 ring-slate-700/80'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <ShieldAlert className="h-3.5 w-3.5 text-indigo-400" />
-                  <span>Hata Raporu</span>
-                  {activeQa.hasRunQa && (
-                    <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                      {openQaCount}
-                    </span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === 'tm'}
-                  onClick={() => setRightTab('tm')}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
-                    rightTab === 'tm'
-                      ? 'bg-[#111827] text-slate-100 shadow-sm ring-1 ring-slate-700/80'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Database className="h-3.5 w-3.5 text-emerald-400" />
-                  <span>Çeviri Belleği (TM)</span>
-                  {fuzzyMatches.length > 0 ? (
-                    <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
-                      {fuzzyMatches.length}
-                    </span>
-                  ) : (
-                    <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                      {tmCount}
-                    </span>
-                  )}
-                </button>
-              </div>
-
-              {rightTab === 'qa' ? (
-                <QaReportPanel
-                  embedded
-                  issues={activeQa.issues}
-                  hasRunQa={activeQa.hasRunQa}
-                  isAiLoading={isAiLoading}
-                  aiError={activeQa.aiError}
-                  hasApiKey={Boolean(geminiSettings.apiKey.trim())}
-                  highlightedSegmentId={highlightedSegmentId}
-                  onSelectIssue={handleSelectIssue}
-                  onFocusSegment={handleFocusSegment}
-                  onApplyFix={handleApplyFix}
-                  onOpenSettings={() => setIsSettingsOpen(true)}
+          {/* Main Active View Container */}
+          <main className="mx-auto w-full max-w-[1600px] flex-1 space-y-3.5 px-4 py-4 sm:px-6">
+            {activeSection === 'editor' && (
+              <>
+                <ProgressBar
+                  segments={segments}
+                  confirmedSegmentIds={activeProject.confirmedSegmentIds}
                 />
-              ) : (
-                <TmPanel
-                  tmCount={tmCount}
-                  activeSegment={activeSegment}
-                  fuzzyMatches={fuzzyMatches}
-                  isSearchingFuzzy={isSearchingFuzzy}
-                  concordanceQuery={concordanceQuery}
-                  onConcordanceQueryChange={setConcordanceQuery}
-                  concordanceResults={concordanceResults}
-                  isSearchingConcordance={isSearchingConcordance}
-                  onApplyTmTarget={handleApplyTmTarget}
-                  onDeleteTmEntry={(id) => void handleDeleteTmEntry(id)}
-                  onImportTmxFile={(file) => void handleImportTmxFile(file)}
-                  onExportTmx={() => void handleExportTmx()}
-                  searchInputRef={tmSearchInputRef}
-                />
-              )}
-            </aside>
-          </div>
+
+                <div className="grid items-start gap-5 lg:grid-cols-12">
+                  <div className="lg:col-span-8">
+                    <SideBySideEditor
+                      segmentationMode={activeProject.segmentationMode}
+                      importedFile={activeProject.importedFile}
+                      qaEditorSettings={qaEditorSettings}
+                      segments={segments}
+                      glossaryTerms={glossaryTerms}
+                      confirmedSegmentIds={activeProject.confirmedSegmentIds}
+                      onToggleConfirmSegment={handleToggleConfirmSegment}
+                      onConfirmSegment={handleConfirmSegment}
+                      onSegmentTargetChange={handleSegmentTargetChange}
+                      issues={activeQa.issues}
+                      highlightedSegmentId={highlightedSegmentId}
+                      highlightToken={highlightToken}
+                      onSelectSegment={setHighlightedSegmentId}
+                      onLoadSample={handleLoadSample}
+                      onTriggerFileImport={() =>
+                        fileImportInputRef.current?.click()
+                      }
+                      onOpenImportView={() => setActiveSection('import-export')}
+                    />
+                  </div>
+
+                  {/* Sticky Right Tabbed Sidebar: Hata Raporu | Çeviri Belleği (TM) */}
+                  <div className="lg:col-span-4">
+                    <aside className="flex flex-col overflow-hidden rounded-xl border border-slate-800/90 bg-[#111827]/90 lg:sticky lg:top-[76px] lg:max-h-[calc(100vh-92px)]">
+                      <div
+                        className="grid grid-cols-2 border-b border-slate-800/90 bg-[#0D1322] p-1"
+                        role="tablist"
+                        aria-label="Sağ panel sekmeleri"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={rightTab === 'qa'}
+                          onClick={() => setRightTab('qa')}
+                          className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
+                            rightTab === 'qa'
+                              ? 'bg-[#111827] text-slate-100 shadow-sm ring-1 ring-slate-700/80'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5 text-indigo-400" />
+                          <span>Hata Raporu</span>
+                          {activeQa.hasRunQa && (
+                            <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                              {openQaCount}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={rightTab === 'tm'}
+                          onClick={() => setRightTab('tm')}
+                          className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
+                            rightTab === 'tm'
+                              ? 'bg-[#111827] text-slate-100 shadow-sm ring-1 ring-slate-700/80'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <Database className="h-3.5 w-3.5 text-emerald-400" />
+                          <span>Çeviri Belleği (TM)</span>
+                          {fuzzyMatches.length > 0 ? (
+                            <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
+                              {fuzzyMatches.length}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                              {tmCount}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+
+                      {rightTab === 'qa' ? (
+                        <QaReportPanel
+                          embedded
+                          issues={activeQa.issues}
+                          hasRunQa={activeQa.hasRunQa}
+                          isAiLoading={isAiLoading}
+                          aiError={activeQa.aiError}
+                          hasApiKey={Boolean(geminiSettings.apiKey.trim())}
+                          isAiEnabled={geminiSettings.enabled}
+                          highlightedSegmentId={highlightedSegmentId}
+                          onSelectIssue={handleSelectIssue}
+                          onFocusSegment={handleFocusSegment}
+                          onApplyFix={handleApplyFix}
+                          onOpenSettings={() => openSettingsAtTab('ai-api')}
+                          onEnableAi={() => {
+                            handleSaveSettings({
+                              ...geminiSettings,
+                              enabled: true,
+                            });
+                            showToast('Gemini AI denetimi açıldı.');
+                          }}
+                        />
+                      ) : (
+                        <TmPanel
+                          tmCount={tmCount}
+                          activeSegment={activeSegment}
+                          fuzzyMatches={fuzzyMatches}
+                          isSearchingFuzzy={isSearchingFuzzy}
+                          concordanceQuery={concordanceQuery}
+                          onConcordanceQueryChange={setConcordanceQuery}
+                          concordanceResults={concordanceResults}
+                          isSearchingConcordance={isSearchingConcordance}
+                          onApplyTmTarget={handleApplyTmTarget}
+                          onDeleteTmEntry={(id) => void handleDeleteTmEntry(id)}
+                          onImportTmxFile={(file) =>
+                            void handleImportTmxFile(file)
+                          }
+                          onExportTmx={() => void handleExportTmx()}
+                          searchInputRef={tmSearchInputRef}
+                        />
+                      )}
+                    </aside>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {activeSection === 'import-export' && (
+              <ImportExportView
+                sourceText={activeProject.sourceText}
+                targetText={activeProject.targetText}
+                onSourceChange={(val) =>
+                  updateActiveProject((p) => ({ ...p, sourceText: val }))
+                }
+                onTargetChange={(val) =>
+                  updateActiveProject((p) => ({ ...p, targetText: val }))
+                }
+                segmentationMode={activeProject.segmentationMode}
+                onSegmentationModeChange={(mode: SegmentationMode) =>
+                  updateActiveProject((p) => ({ ...p, segmentationMode: mode }))
+                }
+                importedFile={activeProject.importedFile}
+                segmentCount={segments.length}
+                hasTargetText={hasTargetText}
+                hasQaReport={activeQa.hasRunQa}
+                onTriggerFileImport={() => fileImportInputRef.current?.click()}
+                onLoadSample={handleLoadSample}
+                onClearAll={handleClearAll}
+                onGoToEditor={() => setActiveSection('editor')}
+                onCopyTarget={handleCopyTarget}
+                onDownloadOriginalFormat={() =>
+                  void handleDownloadOriginalFormat()
+                }
+                onDownloadTxt={handleDownloadTxt}
+                onDownloadMarkdown={handleDownloadMarkdown}
+                onDownloadCsv={handleDownloadCsv}
+              />
+            )}
+
+            {activeSection === 'glossary' && (
+              <GlossaryPanel
+                fullPage
+                terms={glossaryTerms}
+                onAddTerm={handleAddTerm}
+                onDeleteTerm={handleDeleteTerm}
+                onToggleForbidden={handleToggleForbiddenTerm}
+                onClearTerms={handleClearTerms}
+                onBulkAddTerms={handleBulkAddTerms}
+                onImportCsv={(file) => void handleImportGlossaryCsv(file)}
+                onExportCsv={handleExportGlossaryCsv}
+                onImportTbx={(file) => void handleImportGlossaryTbx(file)}
+                onExportTbx={handleExportGlossaryTbx}
+              />
+            )}
+
+            {activeSection === 'tm' && (
+              <TmManagerView
+                tmVersion={tmVersion}
+                onDeleteTmEntry={(id) => void handleDeleteTmEntry(id)}
+                onImportTmxFile={(file) => void handleImportTmxFile(file)}
+                onExportTmx={() => void handleExportTmx()}
+              />
+            )}
+
+            {activeSection === 'analysis' && (
+              <AnalysisView
+                projectName={activeProject.name}
+                sourceLang={sourceLang}
+                targetLang={targetLang}
+                segments={segments}
+                tmVersion={tmVersion}
+                onNotify={showToast}
+              />
+            )}
+
+            {activeSection === 'settings' && (
+              <SettingsView
+                activeTab={settingsTab}
+                onTabChange={setSettingsTab}
+                geminiSettings={geminiSettings}
+                qaEditorSettings={qaEditorSettings}
+                onSaveGemini={handleSaveSettings}
+                onSaveQaEditor={handleSaveQaEditorSettings}
+                onNotify={showToast}
+              />
+            )}
+          </main>
         </div>
-      </main>
-
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        settings={geminiSettings}
-        onSave={handleSaveSettings}
-        onClose={() => setIsSettingsOpen(false)}
-      />
+      </div>
 
       {toastMessage && (
         <div

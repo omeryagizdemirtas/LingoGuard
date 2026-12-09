@@ -47,7 +47,7 @@ export function buildTmxXml(
 <tmx version="1.4">
   <header
     creationtool="LingoGuard"
-    creationtoolversion="0.3.0"
+    creationtoolversion="0.5.0"
     datatype="PlainText"
     segtype="sentence"
     adminlang="en-US"
@@ -62,8 +62,12 @@ ${tuBlocks.join('\n')}
 `;
 }
 
-export function downloadTmxFile(entries: TmEntry[]): void {
-  const xml = buildTmxXml(entries);
+export function downloadTmxFile(
+  entries: TmEntry[],
+  sourceLang = 'en-US',
+  targetLang = 'tr-TR'
+): void {
+  const xml = buildTmxXml(entries, sourceLang, targetLang);
   const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
