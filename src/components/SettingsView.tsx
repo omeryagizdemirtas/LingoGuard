@@ -5,6 +5,7 @@ import {
   EyeOff,
   KeyRound,
   Lock,
+  Repeat2,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
@@ -338,6 +339,87 @@ export function SettingsView({
                       className="h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-900 accent-emerald-500"
                     />
                   </label>
+                </div>
+
+                {/* v1.1.0 — Auto-Propagation */}
+                <div className="rounded-xl border border-slate-800 bg-[#0D1322]/80 p-4">
+                  <div className="mb-3 flex items-center gap-2">
+                    <Repeat2 className="h-4 w-4 text-indigo-400" />
+                    <span className="text-xs font-semibold text-slate-200">
+                      Tekrar Eden Segmentler
+                    </span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {(
+                      [
+                        {
+                          key: 'autoPropagation',
+                          label: 'Otomatik Yayılım (Auto-Propagation)',
+                          description:
+                            'Bir segment onaylandığında, birebir aynı kaynak metne sahip kilitsiz tekrarların hedefi bu çeviriyle otomatik doldurulur.',
+                          dependsOnMain: false,
+                        },
+                        {
+                          key: 'autoPropagationOverwriteConfirmed',
+                          label: 'Onaylı segmentlerin üzerine yaz',
+                          description:
+                            'Kapalıyken yalnızca boş veya taslak (onaylanmamış) tekrarlara yayılır; onaylı tekrarlar korunur.',
+                          dependsOnMain: true,
+                        },
+                        {
+                          key: 'autoPropagationConfirm',
+                          label: 'Yayılan segmentleri de onayla',
+                          description:
+                            'Kapalıyken yayılan tekrarlar inceleme için Taslak olarak işaretlenir; açıkken doğrudan Onaylandı durumuna alınır.',
+                          dependsOnMain: true,
+                        },
+                      ] as const
+                    ).map((item) => {
+                      const disabled =
+                        item.dependsOnMain && !qaDraft.autoPropagation;
+                      const checked = qaDraft[item.key];
+                      return (
+                        <div
+                          key={item.key}
+                          className={`flex items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-[#0B0F19]/80 px-3 py-2.5 transition ${
+                            item.dependsOnMain ? 'ml-4' : ''
+                          } ${disabled ? 'opacity-45' : ''}`}
+                        >
+                          <div>
+                            <span className="text-xs font-semibold text-slate-200">
+                              {item.label}
+                            </span>
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                              {item.description}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={checked}
+                            aria-label={item.label}
+                            disabled={disabled}
+                            onClick={() =>
+                              setQaDraft((prev) => ({
+                                ...prev,
+                                [item.key]: !prev[item.key],
+                              }))
+                            }
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition disabled:cursor-not-allowed ${
+                              checked ? 'bg-indigo-500' : 'bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                                checked ? 'translate-x-6' : 'translate-x-1'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </>
             ) : (
