@@ -99,3 +99,73 @@ export function computeSubtitleMetrics(
     lineLengthExceeded: maxLineLength > maxLineLengthLimit,
   };
 }
+
+export interface TextMatchRange {
+  start: number;
+  end: number;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Finds all occurrences of `query` in `text`, optionally skipping occurrences
+ * that overlap any protected tag span (`[1]`, `{name}`, `<b>`, `%s`, `\n`, etc.).
+ */
+export function findMatchesInText(
+  text: string,
+  query: string,
+  caseSensitive: boolean,
+  skipTags = false
+): TextMatchRange[] {
+  if (!text || !query) return [];
+  const tags = skipTags ? extractTags(text) : [];
+  const flags = caseSensitive ? 'gu' : 'giu';
+  const re = new RegExp(escapeRegExp(query), flags);
+  const ranges: TextMatchRange[] = [];
+
+  for (const m of text.matchAll(re)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (end === start) continue;
+
+    if (skipTags && tags.some((t) => start < t.end && end > t.start)) {
+      continue;
+    }
+    ranges.push({ start, end });
+  }
+
+  return ranges;
+}
+
+/**
+ * Replaces a single match range (or all matches) in `text` while strictly
+ * protecting all tag spans (`[1]`, `{name}`, `<b>`, `%s`, `\n`, etc.).
+ */
+export function replaceAllOutsideTags(
+  text: string,
+  query: string,
+  replacement: string,
+  caseSensitive: boolean
+): { text: string; count: number } {
+  const ranges = findMatchesInText(text, query, caseSensitive, true);
+  if (ranges.length === 0) return { text, count: 0 };
+
+  let out = '';
+  let cursor = 0;
+  for (const r of ranges) {
+    out += text.slice(cursor, r.start) + replacement;
+    cursor = r.end;
+  }
+  out += text.slice(cursor);
+  return { text: out, count: ranges.length };
+}
+
+export function replaceRangeInText(
+  text: string,
+  range: TextMatchRange,
+  replacement: string
+): string {
+  return text.slice(0, range.start) + replacement + text.slice(range.end);
+}

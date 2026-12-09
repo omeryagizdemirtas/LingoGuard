@@ -179,6 +179,7 @@ export interface Project {
   glossaryEntries?: GlossaryTerm[];
   segmentationMode: SegmentationMode;
   confirmedSegmentIds: Record<string, boolean>;
+  aiTranslatedSegmentIds?: Record<string, boolean>;
   importedFile?: ImportedFileInfo;
   structuredSegments?: Segment[];
   updatedAt: number;

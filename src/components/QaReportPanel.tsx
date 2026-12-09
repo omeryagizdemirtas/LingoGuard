@@ -3,11 +3,13 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeftRight,
+  Award,
   Check,
   CheckCircle2,
   Cpu,
   Info,
   Loader2,
+  Printer,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -16,12 +18,15 @@ import {
 import {
   SEVERITY_LABELS,
   type QaIssue,
+  type Segment,
   type Severity,
 } from '../types/qa';
+import { calculateMqmScore } from '../utils/mqmUtils';
 
 type ReportScopeFilter = 'all' | 'deterministic' | 'inconsistency' | 'ai';
 
 interface QaReportPanelProps {
+  segments: Segment[];
   issues: QaIssue[];
   hasRunQa: boolean;
   isAiLoading: boolean;
@@ -32,6 +37,7 @@ interface QaReportPanelProps {
   onSelectIssue: (issue: QaIssue) => void;
   onFocusSegment: (segmentId: string) => void;
   onApplyFix: (issue: QaIssue, customFix?: string) => void;
+  onExportMqmHtml: () => void;
   onOpenSettings: () => void;
   onEnableAi?: () => void;
   embedded?: boolean;
@@ -70,6 +76,7 @@ const SEVERITY_STYLES: Record<
 };
 
 export function QaReportPanel({
+  segments,
   issues,
   hasRunQa,
   isAiLoading,
@@ -80,12 +87,18 @@ export function QaReportPanel({
   onSelectIssue,
   onFocusSegment,
   onApplyFix,
+  onExportMqmHtml,
   onOpenSettings,
   onEnableAi,
   embedded = false,
 }: QaReportPanelProps) {
   const [severityFilter, setSeverityFilter] = useState<'all' | Severity>('all');
   const [scopeFilter, setScopeFilter] = useState<ReportScopeFilter>('all');
+
+  const mqm = useMemo(
+    () => calculateMqmScore(segments, issues),
+    [segments, issues]
+  );
 
   const counts = useMemo(() => {
     const result = {
@@ -167,6 +180,73 @@ export function QaReportPanel({
             </span>
           )}
         </div>
+
+        {/* MQM Quality Score Card */}
+        {hasRunQa && (
+          <div
+            className={`mt-3 rounded-xl border p-3 ${
+              mqm.verdict === 'pass'
+                ? 'border-emerald-500/35 bg-emerald-500/10'
+                : mqm.verdict === 'revision'
+                  ? 'border-amber-500/35 bg-amber-500/10'
+                  : 'border-rose-500/35 bg-rose-500/10'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                  <Award className="h-3.5 w-3.5 text-indigo-300" />
+                  MQM Kalite Puanı
+                </div>
+                <div className="mt-0.5 flex items-baseline gap-1.5">
+                  <span className="font-mono text-2xl font-extrabold text-white">
+                    {mqm.score.toFixed(1)}
+                  </span>
+                  <span className="font-mono text-xs text-slate-400">/ 100</span>
+                </div>
+              </div>
+
+              <span
+                className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                  mqm.verdict === 'pass'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : mqm.verdict === 'revision'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-rose-500 text-white'
+                }`}
+              >
+                {mqm.verdictLabel}
+              </span>
+            </div>
+
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-900/80">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  mqm.verdict === 'pass'
+                    ? 'bg-emerald-400'
+                    : mqm.verdict === 'revision'
+                      ? 'bg-amber-400'
+                      : 'bg-rose-400'
+                }`}
+                style={{ width: `${mqm.score}%` }}
+              />
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-300/85">
+              <span className="font-mono">
+                Ceza: {mqm.totalPenalty}p • Baz: {mqm.wordFloor} kelime
+              </span>
+              <button
+                type="button"
+                onClick={onExportMqmHtml}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-600/80 bg-[#0B0F19]/80 px-2 py-1 text-[10px] font-semibold text-slate-100 transition hover:border-indigo-400 hover:bg-slate-900"
+              >
+                <Printer className="h-3 w-3 text-indigo-300" />
+                QA Raporunu Dışa Aktar (HTML / PDF)
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Summary Severity Stats */}
         <div className="mt-3 grid grid-cols-3 gap-2">

@@ -20,6 +20,7 @@ import {
   SAMPLE_TARGET_TEXT,
 } from './data/sampleData';
 import { runDeterministicQa } from './engine/deterministicQa';
+import { preTranslateSegmentWithContext } from './engine/geminiPreTranslate';
 import { runGeminiQa } from './engine/geminiQa';
 import {
   bulkUpsertTmEntries,
@@ -39,6 +40,7 @@ import {
   type Project,
   type QaEditorSettings,
   type QaIssue,
+  type Segment,
   type SegmentationMode,
   type TmEntry,
   type TmMatch,
@@ -57,6 +59,7 @@ import {
   resolveProjectGlossary,
   serializeGlossaryToText,
 } from './utils/glossary';
+import { downloadMqmHtmlReport } from './utils/mqmUtils';
 import { buildSegments, reconstructTargetText } from './utils/segmenter';
 import {
   exportGlossaryAsCsv,
@@ -210,6 +213,16 @@ export default function App() {
     Record<string, ProjectQaState>
   >({});
   const [isAiLoading, setIsAiLoading] = useState(false);
+
+  // Context-Aware AI Pre-Translate state
+  const [translatingSegmentId, setTranslatingSegmentId] = useState<
+    string | null
+  >(null);
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
 
   const [rightTab, setRightTab] = useState<RightPanelTab>('qa');
   const [highlightedSegmentId, setHighlightedSegmentId] = useState<
@@ -866,6 +879,209 @@ export default function App() {
     [segments, activeProject.importedFile, updateActiveProject]
   );
 
+  const handleBulkUpdateTargets = useCallback(
+    (updates: Record<string, string>) => {
+      const updatedSegments = segments.map((seg) =>
+        updates[seg.id] !== undefined ? { ...seg, target: updates[seg.id] } : seg
+      );
+
+      if (activeProject.importedFile) {
+        updateActiveProject((p) => ({
+          ...p,
+          structuredSegments: updatedSegments,
+          targetText: updatedSegments.map((s) => s.target).join('\n'),
+        }));
+      } else {
+        updateActiveProject((p) => ({
+          ...p,
+          targetText: reconstructTargetText(updatedSegments),
+        }));
+      }
+    },
+    [segments, activeProject.importedFile, updateActiveProject]
+  );
+
+  const applyAiTranslatedTarget = useCallback(
+    (segmentId: string, translatedText: string, baseSegments: Segment[]) => {
+      const updatedSegments = baseSegments.map((seg) =>
+        seg.id === segmentId ? { ...seg, target: translatedText } : seg
+      );
+      updateActiveProject((p) => {
+        const nextConfirmed = { ...p.confirmedSegmentIds };
+        delete nextConfirmed[segmentId]; // AI pre-translations remain draft for human review
+        const nextAiMap = {
+          ...(p.aiTranslatedSegmentIds ?? {}),
+          [segmentId]: true,
+        };
+        if (p.importedFile) {
+          return {
+            ...p,
+            structuredSegments: updatedSegments,
+            targetText: updatedSegments.map((s) => s.target).join('\n'),
+            confirmedSegmentIds: nextConfirmed,
+            aiTranslatedSegmentIds: nextAiMap,
+          };
+        }
+        return {
+          ...p,
+          targetText: reconstructTargetText(updatedSegments),
+          confirmedSegmentIds: nextConfirmed,
+          aiTranslatedSegmentIds: nextAiMap,
+        };
+      });
+      return updatedSegments;
+    },
+    [updateActiveProject]
+  );
+
+  const handlePreTranslateSegment = useCallback(
+    async (segmentId: string) => {
+      if (!geminiSettings.apiKey.trim()) {
+        showToast(
+          'AI Ön Çeviri için Ayarlar → AI & API sekmesinden Gemini API anahtarı ekleyin.'
+        );
+        return;
+      }
+
+      const idx = segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return;
+
+      setTranslatingSegmentId(segmentId);
+      try {
+        const translated = await preTranslateSegmentWithContext({
+          segments,
+          segmentIndexInList: idx,
+          glossaryTerms,
+          settings: geminiSettings,
+          sourceLang,
+          targetLang,
+        });
+        if (translated) {
+          applyAiTranslatedTarget(segmentId, translated, segments);
+          showToast(
+            `Segment #${segments[idx].index} AI ile ön çevrildi (inceleme bekliyor).`
+          );
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'AI ön çeviri sırasında hata oluştu.'
+        );
+      } finally {
+        setTranslatingSegmentId(null);
+      }
+    },
+    [
+      geminiSettings,
+      segments,
+      glossaryTerms,
+      sourceLang,
+      targetLang,
+      applyAiTranslatedTarget,
+      showToast,
+    ]
+  );
+
+  const handleCancelBatchPreTranslate = useCallback(() => {
+    batchAbortRef.current?.abort();
+  }, []);
+
+  const handlePreTranslateEmptySegments = useCallback(async () => {
+    if (!geminiSettings.apiKey.trim()) {
+      showToast(
+        'Toplu AI Ön Çeviri için Ayarlar → AI & API sekmesinden Gemini API anahtarı ekleyin.'
+      );
+      return;
+    }
+
+    const emptyIndices = segments
+      .map((s, idx) =>
+        s.source.trim().length > 0 && s.target.trim().length === 0 ? idx : -1
+      )
+      .filter((idx) => idx !== -1);
+
+    if (emptyIndices.length === 0) {
+      showToast('Ön çevrilecek boş segment bulunamadı.');
+      return;
+    }
+
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+    setBatchProgress({ current: 0, total: emptyIndices.length });
+
+    let workingSegments = [...segments];
+    let completed = 0;
+
+    try {
+      for (let i = 0; i < emptyIndices.length; i++) {
+        if (controller.signal.aborted) break;
+        const segIdx = emptyIndices[i];
+        const seg = workingSegments[segIdx];
+        setBatchProgress({ current: i + 1, total: emptyIndices.length });
+        setTranslatingSegmentId(seg.id);
+
+        const translated = await preTranslateSegmentWithContext({
+          segments: workingSegments,
+          segmentIndexInList: segIdx,
+          glossaryTerms,
+          settings: geminiSettings,
+          sourceLang,
+          targetLang,
+          signal: controller.signal,
+        });
+
+        if (translated) {
+          workingSegments = applyAiTranslatedTarget(
+            seg.id,
+            translated,
+            workingSegments
+          );
+          completed++;
+        }
+
+        // Gentle throttle between sequential calls to avoid rate-limit spikes
+        if (i < emptyIndices.length - 1 && !controller.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+
+      if (controller.signal.aborted) {
+        showToast(
+          `Toplu ön çeviri iptal edildi (${completed} segment çevrildi).`
+        );
+      } else {
+        showToast(
+          `${completed} boş segment bağlamlı AI ile ön çevrildi (Taslak/AI).`
+        );
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        showToast(
+          `Toplu ön çeviri iptal edildi (${completed} segment çevrildi).`
+        );
+      } else {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Toplu ön çeviri sırasında hata oluştu.'
+        );
+      }
+    } finally {
+      setTranslatingSegmentId(null);
+      setBatchProgress(null);
+      batchAbortRef.current = null;
+    }
+  }, [
+    geminiSettings,
+    segments,
+    glossaryTerms,
+    sourceLang,
+    targetLang,
+    applyAiTranslatedTarget,
+    showToast,
+  ]);
+
   const handleApplyTmTarget = useCallback(
     (targetText: string, label?: string) => {
       if (!activeSegment) return;
@@ -1152,6 +1368,7 @@ export default function App() {
       glossaryText: SAMPLE_GLOSSARY,
       glossaryEntries: SAMPLE_GLOSSARY_ENTRIES,
       confirmedSegmentIds: {},
+      aiTranslatedSegmentIds: {},
     }));
     updateActiveQa(() => EMPTY_QA_STATE);
     setHighlightedSegmentId(null);
@@ -1167,6 +1384,7 @@ export default function App() {
       sourceText: '',
       targetText: '',
       confirmedSegmentIds: {},
+      aiTranslatedSegmentIds: {},
     }));
     updateActiveQa(() => EMPTY_QA_STATE);
     setHighlightedSegmentId(null);
@@ -1208,6 +1426,17 @@ export default function App() {
     downloadQaReportAsCsv(activeProject.name, activeQa.issues);
     showToast('QA raporu (.csv) indirildi.');
   }, [activeProject.name, activeQa.issues, showToast]);
+
+  const handleExportMqmHtml = useCallback(() => {
+    downloadMqmHtmlReport(
+      activeProject,
+      segments,
+      activeQa.issues,
+      sourceLang,
+      targetLang
+    );
+    showToast('MQM QA Sertifikası (.html) indirildi — tarayıcıdan PDF yazdırabilirsiniz.');
+  }, [activeProject, segments, activeQa.issues, sourceLang, targetLang, showToast]);
 
   const hasContent =
     segments.length > 0 ||
@@ -1319,9 +1548,22 @@ export default function App() {
                       segments={segments}
                       glossaryTerms={glossaryTerms}
                       confirmedSegmentIds={activeProject.confirmedSegmentIds}
+                      aiTranslatedSegmentIds={
+                        activeProject.aiTranslatedSegmentIds ?? {}
+                      }
+                      translatingSegmentId={translatingSegmentId}
+                      batchProgress={batchProgress}
+                      onPreTranslateSegment={(id) =>
+                        void handlePreTranslateSegment(id)
+                      }
+                      onPreTranslateEmptySegments={() =>
+                        void handlePreTranslateEmptySegments()
+                      }
+                      onCancelBatchPreTranslate={handleCancelBatchPreTranslate}
                       onToggleConfirmSegment={handleToggleConfirmSegment}
                       onConfirmSegment={handleConfirmSegment}
                       onSegmentTargetChange={handleSegmentTargetChange}
+                      onBulkUpdateTargets={handleBulkUpdateTargets}
                       issues={activeQa.issues}
                       highlightedSegmentId={highlightedSegmentId}
                       highlightToken={highlightToken}
@@ -1331,6 +1573,7 @@ export default function App() {
                         fileImportInputRef.current?.click()
                       }
                       onOpenImportView={() => setActiveSection('import-export')}
+                      onNotify={showToast}
                     />
                   </div>
 
@@ -1390,6 +1633,7 @@ export default function App() {
                       {rightTab === 'qa' ? (
                         <QaReportPanel
                           embedded
+                          segments={segments}
                           issues={activeQa.issues}
                           hasRunQa={activeQa.hasRunQa}
                           isAiLoading={isAiLoading}
@@ -1400,6 +1644,7 @@ export default function App() {
                           onSelectIssue={handleSelectIssue}
                           onFocusSegment={handleFocusSegment}
                           onApplyFix={handleApplyFix}
+                          onExportMqmHtml={handleExportMqmHtml}
                           onOpenSettings={() => openSettingsAtTab('ai-api')}
                           onEnableAi={() => {
                             handleSaveSettings({
