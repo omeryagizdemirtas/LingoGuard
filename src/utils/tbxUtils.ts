@@ -1,4 +1,15 @@
-import { TERM_DOMAINS, type GlossaryTerm, type TermDomain } from '../types/qa';
+import {
+  TERM_DOMAINS,
+  type GlossaryTerm,
+  type TermDomain,
+} from '../types/qa';
+import {
+  saveExportedFile,
+  slugifyFileName,
+  type SaveFileResult,
+} from './downloadUtils';
+
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
 function escapeXml(text: string): string {
   return text
@@ -9,18 +20,6 @@ function escapeXml(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function triggerDownload(filename: string, content: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function normalizeDomain(raw: string | undefined): TermDomain {
   if (!raw) return 'Genel';
   const lowered = raw.trim().toLocaleLowerCase('tr-TR');
@@ -28,6 +27,31 @@ function normalizeDomain(raw: string | undefined): TermDomain {
     (d) => d.toLocaleLowerCase('tr-TR') === lowered
   );
   return found ?? 'Genel';
+}
+
+function getElementsByLocalNames(
+  root: Document | Element,
+  localNames: string[]
+): Element[] {
+  const results: Element[] = [];
+  for (const name of localNames) {
+    const byNs = Array.from(root.getElementsByTagNameNS('*', name));
+    if (byNs.length > 0) {
+      results.push(...byNs);
+    } else {
+      results.push(...Array.from(root.getElementsByTagName(name)));
+    }
+  }
+  return results;
+}
+
+function getXmlLang(el: Element): string {
+  return (
+    el.getAttribute('xml:lang') ||
+    el.getAttributeNS(XML_NS, 'lang') ||
+    el.getAttribute('lang') ||
+    ''
+  ).toLowerCase();
 }
 
 /* ==========================================================================
@@ -61,15 +85,28 @@ function parseCsvLine(line: string, delimiter: string): string[] {
 
 export function parseGlossaryCsv(rawCsv: string): GlossaryTerm[] {
   const cleaned = rawCsv.replace(/^\uFEFF/, '');
-  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length === 0) return [];
+  if (cleaned.includes('\u0000')) {
+    throw new Error(
+      'Geçersiz CSV dosyası: İkili (binary) veri tespit edildi. Excel (.xlsx) dosyasını doğrudan yeniden adlandırmak yerine "CSV UTF-8" olarak kaydedin.'
+    );
+  }
 
-  // Auto-detect comma vs semicolon delimiter
+  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length === 0) {
+    throw new Error('Yüklenen CSV terimce dosyası boş.');
+  }
+
+  // Auto-detect comma vs semicolon vs tab delimiter
   const firstLine = lines[0];
+  const semiCount = firstLine.match(/;/g)?.length ?? 0;
+  const commaCount = firstLine.match(/,/g)?.length ?? 0;
+  const tabCount = firstLine.match(/\t/g)?.length ?? 0;
   const delimiter =
-    (firstLine.match(/;/g)?.length ?? 0) > (firstLine.match(/,/g)?.length ?? 0)
-      ? ';'
-      : ',';
+    tabCount > semiCount && tabCount > commaCount
+      ? '\t'
+      : semiCount > commaCount
+        ? ';'
+        : ',';
 
   const parsedRows = lines.map((line) => parseCsvLine(line, delimiter));
 
@@ -92,9 +129,15 @@ export function parseGlossaryCsv(rawCsv: string): GlossaryTerm[] {
     const domain = normalizeDomain(row[2]);
     const note = (row[3] ?? '').trim() || undefined;
     const forbiddenFlag = (row[4] ?? '').trim().toLocaleLowerCase('tr-TR');
-    const forbidden = ['true', '1', 'evet', 'yasaklı', 'yasakli', 'forbidden', 'yes'].includes(
-      forbiddenFlag
-    );
+    const forbidden = [
+      'true',
+      '1',
+      'evet',
+      'yasaklı',
+      'yasakli',
+      'forbidden',
+      'yes',
+    ].includes(forbiddenFlag);
 
     terms.push({
       id: `csv-${Date.now()}-${i}`,
@@ -109,12 +152,19 @@ export function parseGlossaryCsv(rawCsv: string): GlossaryTerm[] {
   return terms;
 }
 
-export function exportGlossaryAsCsv(
+export async function exportGlossaryAsCsv(
   projectName: string,
   terms: GlossaryTerm[]
-): void {
-  const esc = (v: string) => `"${v.replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
-  const headers = ['Kaynak Terim', 'Hedef Terim', 'Alan', 'Kullanım Notu', 'Yasaklı'];
+): Promise<SaveFileResult> {
+  const esc = (v: string) =>
+    `"${v.replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+  const headers = [
+    'Kaynak Terim',
+    'Hedef Terim',
+    'Alan',
+    'Kullanım Notu',
+    'Yasaklı',
+  ];
   const rows = terms.map((t) =>
     [
       t.source,
@@ -128,8 +178,12 @@ export function exportGlossaryAsCsv(
   );
 
   const csv = '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
-  const safeName = projectName.trim().replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'terimce';
-  triggerDownload(`${safeName}-terimce.csv`, csv, 'text/csv;charset=utf-8');
+  const safeName = slugifyFileName(projectName, 'terimce');
+  return saveExportedFile(
+    `${safeName}-terimce.csv`,
+    csv,
+    'text/csv;charset=utf-8'
+  );
 }
 
 /* ==========================================================================
@@ -174,7 +228,7 @@ export function buildTbxXml(
         <title>LingoGuard Termbase Export</title>
       </titleStmt>
       <sourceDesc>
-        <p>Exported from LingoGuard v0.5.0</p>
+        <p>Exported from LingoGuard v1.0.0</p>
       </sourceDesc>
     </fileDesc>
   </martifHeader>
@@ -187,44 +241,103 @@ ${entriesXml.join('\n')}
 `;
 }
 
-export function exportGlossaryAsTbx(
+export async function exportGlossaryAsTbx(
   projectName: string,
   terms: GlossaryTerm[],
   sourceLangIso = 'en-US',
   targetLangIso = 'tr-TR'
-): void {
+): Promise<SaveFileResult> {
   const xml = buildTbxXml(terms, sourceLangIso, targetLangIso);
-  const safeName = projectName.trim().replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'terimce';
-  triggerDownload(`${safeName}-terimce.tbx`, xml, 'application/xml;charset=utf-8');
+  const safeName = slugifyFileName(projectName, 'terimce');
+  return saveExportedFile(
+    `${safeName}-terimce.tbx`,
+    xml,
+    'application/xml;charset=utf-8'
+  );
 }
 
 export function parseGlossaryTbx(
   rawXml: string,
   sourceLangIso = 'en-US'
 ): GlossaryTerm[] {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(rawXml, 'application/xml');
-  if (doc.querySelector('parsererror')) {
-    throw new Error('Geçersiz TBX / XML dosyası: ayrıştırma hatası.');
+  const cleaned = rawXml.replace(/^\uFEFF/, '');
+  if (cleaned.includes('\u0000')) {
+    throw new Error(
+      'Geçersiz TBX dosyası: İkili (binary) veri tespit edildi. Lütfen XML tabanlı bir .tbx terimce dosyası yükleyin.'
+    );
+  }
+  if (!cleaned.trim()) {
+    throw new Error('Yüklenen TBX terimce dosyası boş.');
   }
 
-  const termEntries = Array.from(doc.querySelectorAll('termEntry, conceptEntry'));
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(cleaned, 'application/xml');
+  if (doc.querySelector('parsererror') || !doc.documentElement) {
+    throw new Error(
+      'Geçersiz TBX / XML dosyası: XML söz dizimi bozuk olduğu için ayrıştırılamadı.'
+    );
+  }
+
+  const rootLocal = (
+    doc.documentElement.localName || doc.documentElement.nodeName
+  ).toLowerCase();
+  if (rootLocal !== 'martif' && rootLocal !== 'tbx') {
+    throw new Error(
+      `Geçersiz TBX dosyası: Kök <martif> veya <tbx> etiketi yerine <${doc.documentElement.nodeName}> bulundu.`
+    );
+  }
+
+  // Namespace-safe lookup supporting both TBX v2 (<martif>/<termEntry>/<langSet>)
+  // and TBX v3 ISO 30042 (<tbx xmlns="...">/<conceptEntry>/<langSec>)
+  const termEntries = getElementsByLocalNames(doc, [
+    'termEntry',
+    'conceptEntry',
+  ]);
   const srcPrefix = sourceLangIso.toLowerCase().split('-')[0];
   const terms: GlossaryTerm[] = [];
 
   termEntries.forEach((entry, idx) => {
-    const langSets = Array.from(entry.querySelectorAll('langSet, langSec'));
-    if (langSets.length < 2) return;
+    const langSets = getElementsByLocalNames(entry, ['langSet', 'langSec']);
+    if (langSets.length === 0) return;
+
+    // Support 1-language forbidden term entries as well as standard bilingual entries
+    if (langSets.length === 1) {
+      const onlySet = langSets[0];
+      const termText =
+        getElementsByLocalNames(onlySet, ['term'])[0]?.textContent?.trim() ??
+        '';
+      const adminNote = getElementsByLocalNames(onlySet, ['termNote'])
+        .find((n) => n.getAttribute('type') === 'administrativeStatus')
+        ?.textContent?.toLowerCase() ?? '';
+      if (
+        termText &&
+        (adminNote.includes('forbidden') ||
+          adminNote.includes('notrecommended') ||
+          adminNote.includes('yasak'))
+      ) {
+        const domainText = getElementsByLocalNames(entry, ['descrip'])
+          .find((d) => d.getAttribute('type') === 'subjectField')
+          ?.textContent?.trim();
+        const noteText =
+          getElementsByLocalNames(entry, ['note'])[0]?.textContent?.trim() ||
+          undefined;
+        terms.push({
+          id: `tbx-${Date.now()}-${idx}`,
+          source: '',
+          target: termText,
+          domain: normalizeDomain(domainText),
+          note: noteText,
+          forbidden: true,
+        });
+      }
+      return;
+    }
 
     let srcSet = langSets[0];
     let tgtSet = langSets[1];
 
     const matchedSrc = langSets.find((ls) => {
-      const lang = (
-        ls.getAttribute('xml:lang') ||
-        ls.getAttribute('lang') ||
-        ''
-      ).toLowerCase();
+      const lang = getXmlLang(ls);
       return lang === sourceLangIso.toLowerCase() || lang.startsWith(srcPrefix);
     });
 
@@ -233,19 +346,22 @@ export function parseGlossaryTbx(
       tgtSet = langSets.find((ls) => ls !== matchedSrc) ?? langSets[1];
     }
 
-    const source = srcSet.querySelector('term')?.textContent?.trim() ?? '';
-    const target = tgtSet.querySelector('term')?.textContent?.trim() ?? '';
+    const source =
+      getElementsByLocalNames(srcSet, ['term'])[0]?.textContent?.trim() ?? '';
+    const target =
+      getElementsByLocalNames(tgtSet, ['term'])[0]?.textContent?.trim() ?? '';
     if (!target) return;
 
-    const domainText = entry
-      .querySelector('descrip[type="subjectField"]')
+    const domainText = getElementsByLocalNames(entry, ['descrip'])
+      .find((d) => d.getAttribute('type') === 'subjectField')
       ?.textContent?.trim();
     const noteText =
-      entry.querySelector('note')?.textContent?.trim() || undefined;
+      getElementsByLocalNames(entry, ['note'])[0]?.textContent?.trim() ||
+      undefined;
 
     const adminStatus =
-      tgtSet
-        .querySelector('termNote[type="administrativeStatus"]')
+      getElementsByLocalNames(tgtSet, ['termNote'])
+        .find((n) => n.getAttribute('type') === 'administrativeStatus')
         ?.textContent?.toLowerCase() ?? '';
     const forbidden =
       adminStatus.includes('forbidden') ||

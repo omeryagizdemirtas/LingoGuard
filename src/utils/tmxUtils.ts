@@ -1,4 +1,7 @@
 import type { TmEntry, TmUpsertInput } from '../types/qa';
+import { saveExportedFile, type SaveFileResult } from './downloadUtils';
+
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
 function escapeXml(text: string): string {
   return text
@@ -17,6 +20,24 @@ function formatTmxDate(timestampMs: number): string {
   )}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(
     d.getUTCSeconds()
   )}Z`;
+}
+
+function getElementsByLocalName(
+  root: Document | Element,
+  localName: string
+): Element[] {
+  const byNs = Array.from(root.getElementsByTagNameNS('*', localName));
+  if (byNs.length > 0) return byNs;
+  return Array.from(root.getElementsByTagName(localName));
+}
+
+function getXmlLang(el: Element): string {
+  return (
+    el.getAttribute('xml:lang') ||
+    el.getAttributeNS(XML_NS, 'lang') ||
+    el.getAttribute('lang') ||
+    ''
+  ).toLowerCase();
 }
 
 export function buildTmxXml(
@@ -47,7 +68,7 @@ export function buildTmxXml(
 <tmx version="1.4">
   <header
     creationtool="LingoGuard"
-    creationtoolversion="0.5.0"
+    creationtoolversion="1.0.0"
     datatype="PlainText"
     segtype="sentence"
     adminlang="en-US"
@@ -62,43 +83,60 @@ ${tuBlocks.join('\n')}
 `;
 }
 
-export function downloadTmxFile(
+export async function downloadTmxFile(
   entries: TmEntry[],
   sourceLang = 'en-US',
   targetLang = 'tr-TR'
-): void {
+): Promise<SaveFileResult> {
   const xml = buildTmxXml(entries, sourceLang, targetLang);
-  const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'lingoguard-tm.tmx';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return saveExportedFile(
+    'lingoguard-tm.tmx',
+    xml,
+    'application/xml;charset=utf-8'
+  );
 }
 
 export function parseTmxXml(
   xmlContent: string,
   fallbackProjectName = 'TMX İçe Aktarım'
 ): TmUpsertInput[] {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xmlContent, 'application/xml');
-
-  const parseError = doc.querySelector('parsererror');
-  if (parseError) {
-    throw new Error('Geçersiz TMX / XML dosyası: ayrıştırma hatası oluştu.');
+  const cleaned = xmlContent.replace(/^\uFEFF/, '');
+  if (cleaned.includes('\u0000')) {
+    throw new Error(
+      'Geçersiz TMX dosyası: İkili (binary) veri tespit edildi. Lütfen UTF-8/UTF-16 XML tabanlı bir .tmx dosyası seçin.'
+    );
+  }
+  if (!cleaned.trim()) {
+    throw new Error('Yüklenen TMX dosyası boş.');
   }
 
-  const header = doc.querySelector('header');
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(cleaned, 'application/xml');
+
+  const parseError = doc.querySelector('parsererror');
+  if (parseError || !doc.documentElement) {
+    throw new Error(
+      'Geçersiz TMX / XML dosyası: XML söz dizimi bozuk olduğu için ayrıştırılamadı.'
+    );
+  }
+
+  const rootLocal = (
+    doc.documentElement.localName || doc.documentElement.nodeName
+  ).toLowerCase();
+  if (rootLocal !== 'tmx') {
+    throw new Error(
+      `Geçersiz TMX dosyası: Kök <tmx> etiketi yerine <${doc.documentElement.nodeName}> bulundu.`
+    );
+  }
+
+  const header = getElementsByLocalName(doc, 'header')[0];
   const srcLangAttr = (header?.getAttribute('srclang') ?? '').toLowerCase();
 
-  const tuElements = Array.from(doc.querySelectorAll('tu'));
+  const tuElements = getElementsByLocalName(doc, 'tu');
   const results: TmUpsertInput[] = [];
 
   for (const tu of tuElements) {
-    const tuvs = Array.from(tu.querySelectorAll('tuv'));
+    const tuvs = getElementsByLocalName(tu, 'tuv');
     if (tuvs.length < 2) continue;
 
     let srcTuv = tuvs[0];
@@ -106,12 +144,10 @@ export function parseTmxXml(
 
     if (srcLangAttr && srcLangAttr !== '*all*') {
       const matchedSrc = tuvs.find((tuv) => {
-        const lang = (
-          tuv.getAttribute('xml:lang') ||
-          tuv.getAttribute('lang') ||
-          ''
-        ).toLowerCase();
-        return lang === srcLangAttr || lang.startsWith(srcLangAttr.split('-')[0]);
+        const lang = getXmlLang(tuv);
+        return (
+          lang === srcLangAttr || lang.startsWith(srcLangAttr.split('-')[0])
+        );
       });
       if (matchedSrc) {
         srcTuv = matchedSrc;
@@ -119,12 +155,14 @@ export function parseTmxXml(
       }
     }
 
-    const srcSeg = srcTuv.querySelector('seg')?.textContent?.trim() ?? '';
-    const tgtSeg = tgtTuv.querySelector('seg')?.textContent?.trim() ?? '';
+    const srcSeg =
+      getElementsByLocalName(srcTuv, 'seg')[0]?.textContent?.trim() ?? '';
+    const tgtSeg =
+      getElementsByLocalName(tgtTuv, 'seg')[0]?.textContent?.trim() ?? '';
 
     if (!srcSeg || !tgtSeg) continue;
 
-    const projectProp = Array.from(tu.querySelectorAll('prop'))
+    const projectProp = getElementsByLocalName(tu, 'prop')
       .find((p) => p.getAttribute('type') === 'x-project')
       ?.textContent?.trim();
 

@@ -7,6 +7,7 @@ import {
   type Segment,
 } from '../types/qa';
 import { extractTags } from '../utils/tagUtils';
+import { requestGeminiJson } from './geminiClient';
 
 export interface PreTranslateContextOptions {
   segments: Segment[];
@@ -16,6 +17,10 @@ export interface PreTranslateContextOptions {
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
   signal?: AbortSignal;
+}
+
+interface GeminiTranslationPayload {
+  translation?: string;
 }
 
 export async function preTranslateSegmentWithContext({
@@ -131,11 +136,6 @@ ${contextBlock}${glossaryBlock}${forbiddenBlock}${tmHintBlock}${tagsBlock}
 ${current.source}
 """`;
 
-  const model = settings.model || 'gemini-2.5-flash';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
   const requestBody = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig: {
@@ -151,63 +151,21 @@ ${current.source}
     },
   };
 
-  let response: Response;
-  try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody),
-      signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
-    }
+  const parsed = await requestGeminiJson<GeminiTranslationPayload>({
+    apiKey,
+    model: settings.model || 'gemini-2.5-flash',
+    requestBody,
+    timeoutMs: 30_000,
+    maxRetries: 2,
+    signal,
+    contextLabel: 'Gemini Ön Çeviri',
+  });
+
+  if (typeof parsed?.translation !== 'string' || !parsed.translation.trim()) {
     throw new Error(
-      'Gemini API sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.'
+      'Gemini Ön Çeviri geçerli bir çeviri metni üretmedi. Lütfen tekrar deneyin.'
     );
   }
 
-  if (!response.ok) {
-    let detail = '';
-    try {
-      const errJson = (await response.json()) as {
-        error?: { message?: string };
-      };
-      detail = errJson.error?.message ?? '';
-    } catch {
-      // ignore
-    }
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
-      throw new Error(
-        `Gemini API anahtarı geçersiz veya yetkisiz (${response.status}).${
-          detail ? ` ${detail}` : ''
-        }`
-      );
-    }
-    if (response.status === 429) {
-      throw new Error(
-        'Gemini API hız/kota limiti aşıldı (429). Kısa süre bekleyip tekrar deneyin.'
-      );
-    }
-    throw new Error(
-      `Gemini Ön Çeviri hatası (${response.status}).${detail ? ` ${detail}` : ''}`
-    );
-  }
-
-  const data = (await response.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) {
-    throw new Error('Gemini API boş çeviri yanıtı döndürdü.');
-  }
-
-  try {
-    const parsed = JSON.parse(rawText) as { translation?: string };
-    return (parsed.translation ?? '').trim();
-  } catch {
-    return rawText.trim();
-  }
+  return parsed.translation.trim();
 }

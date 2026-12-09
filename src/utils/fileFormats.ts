@@ -5,6 +5,12 @@ import type {
   Project,
   Segment,
 } from '../types/qa';
+import {
+  arrayBufferToBase64,
+  base64ToArrayBuffer,
+  saveExportedFile,
+  type SaveFileResult,
+} from './downloadUtils';
 
 export interface ImportedProjectPayload {
   projectName: string;
@@ -17,39 +23,25 @@ export interface ImportedProjectPayload {
 // In-memory store for large DOCX binary archives so huge Word docs never hit localStorage quota
 const docxBinaryMemoryStore = new Map<string, ArrayBuffer>();
 
-const WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const WORD_NS =
+  'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
+const DOCX_INLINE_CONTAINERS = new Set([
+  'hyperlink',
+  'smartTag',
+  'fldSimple',
+  'ins',
+  'moveTo',
+]);
 
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
-
-function triggerBlobDownload(filename: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
-}
+const DOCX_SKIPPED_CONTAINERS = new Set([
+  'p',
+  'tbl',
+  'del',
+  'moveFrom',
+  'pPr',
+]);
 
 function buildTranslatedFileName(originalName: string, ext: string): string {
   const dotIdx = originalName.lastIndexOf('.');
@@ -58,12 +50,44 @@ function buildTranslatedFileName(originalName: string, ext: string): string {
 }
 
 export function detectFileFormat(fileName: string): ImportedFileFormat | null {
-  const lower = fileName.toLowerCase();
+  const lower = fileName.trim().toLowerCase();
   if (lower.endsWith('.docx')) return 'docx';
   if (lower.endsWith('.srt')) return 'srt';
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.xliff') || lower.endsWith('.xlf')) return 'xliff';
   return null;
+}
+
+function assertNonBinaryText(raw: string, formatLabel: string): void {
+  if (raw.includes('\u0000')) {
+    throw new Error(
+      `Geçersiz ${formatLabel} dosyası: İkili (binary) veri tespit edildi. Lütfen UTF-8 metin tabanlı geçerli bir ${formatLabel} dosyası yükleyin.`
+    );
+  }
+}
+
+function getElementsByLocalName(
+  root: Document | Element,
+  localName: string
+): Element[] {
+  const byNs = Array.from(root.getElementsByTagNameNS('*', localName));
+  if (byNs.length > 0) return byNs;
+  return Array.from(root.getElementsByTagName(localName));
+}
+
+function getFirstChildByLocalName(
+  parent: Element,
+  localName: string
+): Element | undefined {
+  for (const child of Array.from(parent.childNodes)) {
+    if (
+      child.nodeType === Node.ELEMENT_NODE &&
+      (child as Element).localName === localName
+    ) {
+      return child as Element;
+    }
+  }
+  return getElementsByLocalName(parent, localName)[0];
 }
 
 /* ==========================================================================
@@ -93,6 +117,15 @@ function hasInlineFormatting(rPrEl: Element | undefined): boolean {
   );
 }
 
+function runHasGraphicOnly(rEl: Element): boolean {
+  const hasGraphic =
+    rEl.getElementsByTagNameNS(WORD_NS, 'drawing').length > 0 ||
+    rEl.getElementsByTagNameNS(WORD_NS, 'pict').length > 0 ||
+    rEl.getElementsByTagNameNS(WORD_NS, 'object').length > 0;
+  if (!hasGraphic) return false;
+  return getRunVisibleText(rEl).length === 0;
+}
+
 function getRunVisibleText(rEl: Element): string {
   let out = '';
   for (const child of Array.from(rEl.childNodes)) {
@@ -110,19 +143,85 @@ function getRunVisibleText(rEl: Element): string {
   return out;
 }
 
+function collectParagraphTextRuns(pEl: Element): Element[] {
+  const runs: Element[] = [];
+
+  const visitChildren = (container: Element) => {
+    for (const node of Array.from(container.childNodes)) {
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = node as Element;
+      const local = el.localName;
+      if (DOCX_SKIPPED_CONTAINERS.has(local)) {
+        continue;
+      }
+      if (local === 'r') {
+        if (!runHasGraphicOnly(el)) {
+          runs.push(el);
+        }
+      } else if (DOCX_INLINE_CONTAINERS.has(local)) {
+        visitChildren(el);
+      }
+    }
+  };
+
+  visitChildren(pEl);
+  return runs;
+}
+
+function removeParagraphTextNodes(pEl: Element): void {
+  for (const child of Array.from(pEl.childNodes)) {
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const el = child as Element;
+    const local = el.localName;
+    if (local === 'r') {
+      if (!runHasGraphicOnly(el)) {
+        pEl.removeChild(el);
+      }
+    } else if (DOCX_INLINE_CONTAINERS.has(local)) {
+      pEl.removeChild(el);
+    }
+  }
+}
+
 async function importDocxFile(file: File): Promise<ImportedProjectPayload> {
   const buffer = await file.arrayBuffer();
-  const zip = await JSZip.loadAsync(buffer);
-  const docFile = zip.file('word/document.xml');
-  if (!docFile) {
-    throw new Error('Geçersiz .docx dosyası: word/document.xml bulunamadı.');
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (rawMsg.includes('encrypted')) {
+      throw new Error(
+        'Şifreli veya parola korumalı .docx dosyaları açılamaz. Lütfen şifresiz bir Word belgesi yükleyin.'
+      );
+    }
+    throw new Error(
+      'Bozuk veya geçersiz .docx dosyası: Word ZIP arşivi okunamadı (eski .doc biçimi veya hasarlı dosya olabilir).'
+    );
   }
 
-  const xmlText = await docFile.async('string');
+  const docFile = zip.file('word/document.xml');
+  if (!docFile) {
+    throw new Error(
+      'Geçersiz .docx dosyası: arşiv içinde word/document.xml bulunamadı.'
+    );
+  }
+
+  let xmlText: string;
+  try {
+    xmlText = await docFile.async('string');
+  } catch {
+    throw new Error(
+      'Bozuk .docx dosyası: word/document.xml sıkıştırılmış içeriği okunamadı.'
+    );
+  }
+
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
   if (doc.querySelector('parsererror')) {
-    throw new Error('Word belge XML içeriği ayrıştırılamadı.');
+    throw new Error(
+      'Bozuk .docx dosyası: Word belge XML içeriği ayrıştırılamadı.'
+    );
   }
 
   const serializer = new XMLSerializer();
@@ -131,11 +230,7 @@ async function importDocxFile(file: File): Promise<ImportedProjectPayload> {
   let segIndex = 1;
 
   paragraphs.forEach((pEl, pIdx) => {
-    // Collect direct child runs (skip nested runs inside sub-paragraphs)
-    const runs = Array.from(pEl.childNodes).filter(
-      (n): n is Element =>
-        n.nodeType === Node.ELEMENT_NODE && (n as Element).localName === 'r'
-    );
+    const runs = collectParagraphTextRuns(pEl);
     if (runs.length === 0) return;
 
     const runInfos = runs
@@ -177,7 +272,6 @@ async function importDocxFile(file: File): Promise<ImportedProjectPayload> {
     if (!hasMixedFormatting) {
       sourceStr = merged.map((m) => m.text).join('');
     } else {
-      // Base formatting is the most common (or unstyled) run style
       const baseKey =
         merged.find((m) => !m.isStyled)?.rPrXml ?? merged[0].rPrXml;
       let tagNum = 1;
@@ -210,10 +304,14 @@ async function importDocxFile(file: File): Promise<ImportedProjectPayload> {
   });
 
   if (segments.length === 0) {
-    throw new Error('.docx dosyasında okunabilir metin paragrafı bulunamadı.');
+    throw new Error(
+      '.docx dosyasında çevrilebilir metin paragrafı bulunamadı (belge boş veya yalnızca görsel içeriyor olabilir).'
+    );
   }
 
-  const assetKey = `docx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const assetKey = `docx-${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 7)}`;
   docxBinaryMemoryStore.set(assetKey, buffer);
 
   // Persist base64 to localStorage if file is <= 1.2 MB so reloads preserve DOCX export
@@ -265,7 +363,7 @@ function buildDocxRun(
 async function exportDocxProject(
   project: Project,
   segments: Segment[]
-): Promise<void> {
+): Promise<SaveFileResult> {
   const info = project.importedFile;
   if (!info || info.format !== 'docx') {
     throw new Error('Bu proje .docx olarak içe aktarılmamış.');
@@ -275,16 +373,28 @@ async function exportDocxProject(
   if (info.docxAssetKey && docxBinaryMemoryStore.has(info.docxAssetKey)) {
     buffer = docxBinaryMemoryStore.get(info.docxAssetKey);
   } else if (info.originalPayload) {
-    buffer = base64ToArrayBuffer(info.originalPayload);
+    try {
+      buffer = base64ToArrayBuffer(info.originalPayload);
+    } catch {
+      throw new Error(
+        'Kaydedilmiş .docx arşiv verisi bozuk. Lütfen orijinal Word dosyasını yeniden içe aktarın.'
+      );
+    }
   }
 
   if (!buffer) {
     throw new Error(
-      'Orijinal .docx arşivi bellekte bulunamadı (dosya çok büyük olduğu için sayfa yenilendikten sonra yeniden içe aktarılmalıdır).'
+      'Orijinal .docx arşivi bellekte bulunamadı (büyük Word dosyaları uygulama yeniden başlatıldığında tekrar içe aktarılmalıdır).'
     );
   }
 
-  const zip = await JSZip.loadAsync(buffer);
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch {
+    throw new Error('Orijinal .docx arşivi okunamadı.');
+  }
+
   const docFile = zip.file('word/document.xml');
   if (!docFile) {
     throw new Error('word/document.xml bulunamadı.');
@@ -293,6 +403,10 @@ async function exportDocxProject(
   const xmlText = await docFile.async('string');
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
+  if (doc.querySelector('parsererror')) {
+    throw new Error('Word XML şablonu ayrıştırılamadı.');
+  }
+
   const serializer = new XMLSerializer();
   const paragraphs = Array.from(doc.getElementsByTagNameNS(WORD_NS, 'p'));
 
@@ -304,30 +418,24 @@ async function exportDocxProject(
     const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
     const docxTags = seg.meta?.docxTags;
 
-    const existingRuns = Array.from(pEl.childNodes).filter(
-      (n): n is Element =>
-        n.nodeType === Node.ELEMENT_NODE && (n as Element).localName === 'r'
-    );
+    const existingRuns = collectParagraphTextRuns(pEl);
     if (existingRuns.length === 0) continue;
 
     // Preserve base rPr from the first non-styled run (or first run)
     const baseRun =
       existingRuns.find(
-        (r) => !hasInlineFormatting(r.getElementsByTagNameNS(WORD_NS, 'rPr')[0])
+        (r) =>
+          !hasInlineFormatting(r.getElementsByTagNameNS(WORD_NS, 'rPr')[0])
       ) ?? existingRuns[0];
     const baseRPrXml = getRunFormattingKey(baseRun, serializer) || null;
 
-    // Remove old text runs while keeping <w:pPr>, bookmarks, etc.
-    for (const oldRun of existingRuns) {
-      pEl.removeChild(oldRun);
-    }
+    // Remove old text runs & inline containers while preserving <w:pPr>, bookmarks, and graphic runs
+    removeParagraphTextNodes(pEl);
 
     if (!docxTags || Object.keys(docxTags).length === 0) {
-      // Strip any stray [N] tags if user typed them manually
       const cleanText = finalText.replace(/\[\/?\d+\]/g, '');
       pEl.appendChild(buildDocxRun(doc, cleanText, baseRPrXml));
     } else {
-      // Rebuild inline formatted runs from [N]...[/N] markers
       const tagRegex = /\[(\d+)\]([\s\S]*?)\[\/\1\]/g;
       let lastIdx = 0;
       for (const m of finalText.matchAll(tagRegex)) {
@@ -351,56 +459,119 @@ async function exportDocxProject(
 
   const updatedXml = serializer.serializeToString(doc);
   zip.file('word/document.xml', updatedXml);
-  const outBlob = await zip.generateAsync({
-    type: 'blob',
+  const outBytes = await zip.generateAsync({
+    type: 'uint8array',
     mimeType:
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
 
-  triggerBlobDownload(buildTranslatedFileName(info.fileName, 'docx'), outBlob);
+  return saveExportedFile(
+    buildTranslatedFileName(info.fileName, 'docx'),
+    outBytes,
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  );
 }
 
 /* ==========================================================================
    2. SRT (SubRip Subtitles) — Import & Timecode-Preserving Export
    ========================================================================== */
 
-function parseSrtTimeToMs(timeStr: string): number {
-  const m = timeStr
-    .trim()
-    .match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
-  if (!m) return 0;
+const SRT_TIMECODE_RE = /^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/;
+const SRT_TIMELINE_RE =
+  /^(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})(?:\s+.*)?$/;
+
+function parseSrtTimeToMs(timeStr: string): number | null {
+  const m = timeStr.trim().match(SRT_TIMECODE_RE);
+  if (!m) return null;
   const hh = Number(m[1]);
   const mm = Number(m[2]);
   const ss = Number(m[3]);
+  if (mm > 59 || ss > 59) return null;
   const ms = Number(m[4].padEnd(3, '0'));
   return ((hh * 60 + mm) * 60 + ss) * 1000 + ms;
 }
 
+function splitSrtIntoCueBlocks(raw: string): string[] {
+  const lines = raw.split(/\r?\n/);
+  const blocks: string[] = [];
+  let current: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed === '') {
+      if (current.length > 0) {
+        blocks.push(current.join('\n'));
+        current = [];
+      }
+      continue;
+    }
+
+    // Handle malformed SRTs missing a blank line before the next numbered cue
+    const nextTrimmed = (lines[i + 1] ?? '').trim();
+    if (
+      current.length >= 2 &&
+      /^\d+$/.test(trimmed) &&
+      SRT_TIMELINE_RE.test(nextTrimmed)
+    ) {
+      blocks.push(current.join('\n'));
+      current = [line];
+      continue;
+    }
+
+    // Handle malformed SRTs missing both a blank line and cue index before the next timecode line
+    if (
+      current.length >= 2 &&
+      current.some((l) => SRT_TIMELINE_RE.test(l.trim())) &&
+      SRT_TIMELINE_RE.test(trimmed)
+    ) {
+      blocks.push(current.join('\n'));
+      current = [line];
+      continue;
+    }
+
+    current.push(line);
+  }
+
+  if (current.length > 0) {
+    blocks.push(current.join('\n'));
+  }
+
+  return blocks;
+}
+
 async function importSrtFile(file: File): Promise<ImportedProjectPayload> {
   const raw = (await file.text()).replace(/^\uFEFF/, '');
-  const blocks = raw
-    .trim()
-    .split(/\r?\n\s*\r?\n/)
-    .filter((b) => b.trim().length > 0);
+  assertNonBinaryText(raw, '.srt');
 
+  if (!raw.trim()) {
+    throw new Error('Yüklenen .srt altyazı dosyası boş.');
+  }
+
+  const blocks = splitSrtIntoCueBlocks(raw.trim());
   const segments: Segment[] = [];
   let segIndex = 1;
 
   for (const block of blocks) {
     const lines = block.split(/\r?\n/);
-    const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+    const timeLineIdx = lines.findIndex((l) => SRT_TIMELINE_RE.test(l.trim()));
     if (timeLineIdx === -1) continue;
+
+    const match = lines[timeLineIdx].trim().match(SRT_TIMELINE_RE);
+    if (!match) continue;
+
+    const startTime = match[1];
+    const endTime = match[2];
+    const startMs = parseSrtTimeToMs(startTime);
+    const endMs = parseSrtTimeToMs(endTime);
+    if (startMs === null || endMs === null) continue;
 
     const srtIndex =
       timeLineIdx > 0 && /^\d+$/.test(lines[timeLineIdx - 1].trim())
         ? Number(lines[timeLineIdx - 1].trim())
         : segIndex;
 
-    const timeParts = lines[timeLineIdx].split('-->');
-    const startTime = timeParts[0]?.trim() ?? '00:00:00,000';
-    const endTime = (timeParts[1]?.trim() ?? '00:00:01,000').split(/\s+/)[0];
-    const startMs = parseSrtTimeToMs(startTime);
-    const endMs = parseSrtTimeToMs(endTime);
     const durationSec = Math.max(0.1, (endMs - startMs) / 1000);
 
     const textBody = lines
@@ -426,7 +597,9 @@ async function importSrtFile(file: File): Promise<ImportedProjectPayload> {
   }
 
   if (segments.length === 0) {
-    throw new Error('.srt dosyasında geçerli altyazı bloğu bulunamadı.');
+    throw new Error(
+      "Geçersiz .srt dosyası: '00:00:01,000 --> 00:00:04,000' biçiminde geçerli zaman kodlu ve metin içeren altyazı bloğu bulunamadı."
+    );
   }
 
   return {
@@ -441,7 +614,10 @@ async function importSrtFile(file: File): Promise<ImportedProjectPayload> {
   };
 }
 
-function exportSrtProject(project: Project, segments: Segment[]): void {
+async function exportSrtProject(
+  project: Project,
+  segments: Segment[]
+): Promise<SaveFileResult> {
   const info = project.importedFile;
   if (!info || info.format !== 'srt') {
     throw new Error('Bu proje .srt olarak içe aktarılmamış.');
@@ -456,8 +632,11 @@ function exportSrtProject(project: Project, segments: Segment[]): void {
   });
 
   const content = blocks.join('\r\n\r\n') + '\r\n';
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  triggerBlobDownload(buildTranslatedFileName(info.fileName, 'srt'), blob);
+  return saveExportedFile(
+    buildTranslatedFileName(info.fileName, 'srt'),
+    content,
+    'text/plain;charset=utf-8'
+  );
 }
 
 /* ==========================================================================
@@ -471,42 +650,73 @@ function formatJsonPath(parts: JsonPathPart[]): string {
     if (typeof part === 'number') {
       return `${acc}[${part}]`;
     }
-    return acc ? `${acc}.${part}` : part;
+    if (!acc) return part;
+    return part.includes('.') ? `${acc}["${part}"]` : `${acc}.${part}`;
   }, '');
 }
 
-function parseJsonPath(path: string): JsonPathPart[] {
+function parseLegacyJsonPath(path: string): JsonPathPart[] {
   const parts: JsonPathPart[] = [];
-  const tokenRe = /([^.[\]]+)|\[(\d+)\]/g;
+  const tokenRe = /\["([^"]+)"\]|([^.[\]]+)|\[(\d+)\]/g;
   for (const m of path.matchAll(tokenRe)) {
     if (m[1] !== undefined) parts.push(m[1]);
-    else if (m[2] !== undefined) parts.push(Number(m[2]));
+    else if (m[2] !== undefined) parts.push(m[2]);
+    else if (m[3] !== undefined) parts.push(Number(m[3]));
   }
   return parts;
 }
 
-function setAtJsonPath(root: unknown, path: string, value: string): void {
-  const parts = parseJsonPath(path);
-  if (parts.length === 0) return;
+function setAtJsonPathParts(
+  root: unknown,
+  parts: JsonPathPart[],
+  value: string
+): void {
+  if (parts.length === 0 || root === null || typeof root !== 'object') return;
   let current: Record<string | number, unknown> = root as Record<
     string | number,
     unknown
   >;
   for (let i = 0; i < parts.length - 1; i++) {
     const key = parts[i];
-    if (current[key] === undefined || current[key] === null) return;
-    current = current[key] as Record<string | number, unknown>;
+    const next = current[key];
+    if (next === undefined || next === null || typeof next !== 'object') return;
+    current = next as Record<string | number, unknown>;
   }
   current[parts[parts.length - 1]] = value;
 }
 
+function setAtLegacyKeyPath(root: unknown, path: string, value: string): void {
+  if (!path || root === null || typeof root !== 'object') return;
+  const rootObj = root as Record<string, unknown>;
+  // Backwards compatibility for flat JSON keys containing dots (e.g. {"auth.login.title": "..."})
+  if (Object.prototype.hasOwnProperty.call(rootObj, path)) {
+    rootObj[path] = value;
+    return;
+  }
+  setAtJsonPathParts(root, parseLegacyJsonPath(path), value);
+}
+
 async function importJsonFile(file: File): Promise<ImportedProjectPayload> {
   const raw = (await file.text()).replace(/^\uFEFF/, '');
+  assertNonBinaryText(raw, '.json');
+
+  if (!raw.trim()) {
+    throw new Error('Yüklenen JSON dosyası boş.');
+  }
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new Error('Geçersiz JSON dosyası: söz dizimi hatası.');
+    throw new Error(
+      'Geçersiz JSON dosyası: Söz dizimi (syntax) hatası nedeniyle dosya ayrıştırılamadı.'
+    );
+  }
+
+  if (parsed === null || typeof parsed !== 'object') {
+    throw new Error(
+      'Geçersiz JSON yapısı: Yerelleştirme dosyasının kök elemanı bir nesne ({...}) veya dizi ([...]) olmalıdır.'
+    );
   }
 
   const segments: Segment[] = [];
@@ -523,6 +733,7 @@ async function importJsonFile(file: File): Promise<ImportedProjectPayload> {
         target: '',
         meta: {
           keyPath: formatJsonPath(path),
+          jsonPath: path,
         },
       });
       segIndex++;
@@ -538,7 +749,9 @@ async function importJsonFile(file: File): Promise<ImportedProjectPayload> {
   walk(parsed, []);
 
   if (segments.length === 0) {
-    throw new Error('JSON dosyasında çevrilebilir metin değeri bulunamadı.');
+    throw new Error(
+      'JSON dosyasında çevrilebilir metin (string) değeri bulunamadı.'
+    );
   }
 
   return {
@@ -554,23 +767,37 @@ async function importJsonFile(file: File): Promise<ImportedProjectPayload> {
   };
 }
 
-function exportJsonProject(project: Project, segments: Segment[]): void {
+async function exportJsonProject(
+  project: Project,
+  segments: Segment[]
+): Promise<SaveFileResult> {
   const info = project.importedFile;
   if (!info || info.format !== 'json' || !info.originalPayload) {
     throw new Error('Orijinal JSON yapısı bulunamadı.');
   }
 
-  const clone = JSON.parse(info.originalPayload) as unknown;
+  let clone: unknown;
+  try {
+    clone = JSON.parse(info.originalPayload) as unknown;
+  } catch {
+    throw new Error('Orijinal JSON şablonu ayrıştırılamadı.');
+  }
+
   for (const seg of segments) {
-    const keyPath = seg.meta?.keyPath;
-    if (!keyPath) continue;
     const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
-    setAtJsonPath(clone, keyPath, finalText);
+    if (Array.isArray(seg.meta?.jsonPath) && seg.meta.jsonPath.length > 0) {
+      setAtJsonPathParts(clone, seg.meta.jsonPath, finalText);
+    } else if (seg.meta?.keyPath) {
+      setAtLegacyKeyPath(clone, seg.meta.keyPath, finalText);
+    }
   }
 
   const outJson = JSON.stringify(clone, null, 2) + '\n';
-  const blob = new Blob([outJson], { type: 'application/json;charset=utf-8' });
-  triggerBlobDownload(buildTranslatedFileName(info.fileName, 'json'), blob);
+  return saveExportedFile(
+    buildTranslatedFileName(info.fileName, 'json'),
+    outJson,
+    'application/json;charset=utf-8'
+  );
 }
 
 /* ==========================================================================
@@ -579,21 +806,38 @@ function exportJsonProject(project: Project, segments: Segment[]): void {
 
 async function importXliffFile(file: File): Promise<ImportedProjectPayload> {
   const raw = (await file.text()).replace(/^\uFEFF/, '');
+  assertNonBinaryText(raw, 'XLIFF');
+
+  if (!raw.trim()) {
+    throw new Error('Yüklenen XLIFF dosyası boş.');
+  }
+
   const parser = new DOMParser();
   const doc = parser.parseFromString(raw, 'application/xml');
-  if (doc.querySelector('parsererror')) {
-    throw new Error('Geçersiz XLIFF / XML dosyası: ayrıştırma hatası.');
+  if (doc.querySelector('parsererror') || !doc.documentElement) {
+    throw new Error(
+      'Geçersiz XLIFF / XML dosyası: XML yapısı bozuk olduğu için ayrıştırılamadı.'
+    );
+  }
+
+  const rootLocal = (
+    doc.documentElement.localName || doc.documentElement.nodeName
+  ).toLowerCase();
+  if (!rootLocal.endsWith('xliff')) {
+    throw new Error(
+      `Geçersiz XLIFF dosyası: Kök <xliff> etiketi yerine <${doc.documentElement.nodeName}> bulundu.`
+    );
   }
 
   const segments: Segment[] = [];
   let segIndex = 1;
 
-  // Try XLIFF 1.2 <trans-unit> first
-  const transUnits = Array.from(doc.getElementsByTagName('trans-unit'));
+  // Try XLIFF 1.2 <trans-unit> first (namespace-aware)
+  const transUnits = getElementsByLocalName(doc, 'trans-unit');
   if (transUnits.length > 0) {
     transUnits.forEach((tu, idx) => {
-      const srcEl = tu.getElementsByTagName('source')[0];
-      const tgtEl = tu.getElementsByTagName('target')[0];
+      const srcEl = getFirstChildByLocalName(tu, 'source');
+      const tgtEl = getFirstChildByLocalName(tu, 'target');
       const src = srcEl?.textContent?.trim() ?? '';
       const tgt = tgtEl?.textContent?.trim() ?? '';
       if (!src && !tgt) return;
@@ -605,24 +849,25 @@ async function importXliffFile(file: File): Promise<ImportedProjectPayload> {
         source: src,
         target: tgt,
         meta: {
-          unitId: tu.getAttribute('id') ?? String(idx),
+          unitId: tu.getAttribute('id') ?? String(idx + 1),
           xliffVersion: '1.2',
+          xliffOrderIndex: idx,
         },
       });
       segIndex++;
     });
   } else {
     // Fallback to XLIFF 2.0 <unit> / <segment>
-    const xliffSegments = Array.from(doc.getElementsByTagName('segment'));
+    const xliffSegments = getElementsByLocalName(doc, 'segment');
     xliffSegments.forEach((segEl, idx) => {
-      const srcEl = segEl.getElementsByTagName('source')[0];
-      const tgtEl = segEl.getElementsByTagName('target')[0];
+      const srcEl = getFirstChildByLocalName(segEl, 'source');
+      const tgtEl = getFirstChildByLocalName(segEl, 'target');
       const src = srcEl?.textContent?.trim() ?? '';
       const tgt = tgtEl?.textContent?.trim() ?? '';
       if (!src && !tgt) return;
 
       const parentUnitId =
-        segEl.parentElement?.getAttribute('id') ?? String(idx);
+        segEl.parentElement?.getAttribute('id') ?? String(idx + 1);
       segments.push({
         id: `seg-${segIndex}`,
         index: segIndex,
@@ -632,6 +877,7 @@ async function importXliffFile(file: File): Promise<ImportedProjectPayload> {
         meta: {
           unitId: `${parentUnitId}:${idx}`,
           xliffVersion: '2.0',
+          xliffOrderIndex: idx,
         },
       });
       segIndex++;
@@ -639,7 +885,9 @@ async function importXliffFile(file: File): Promise<ImportedProjectPayload> {
   }
 
   if (segments.length === 0) {
-    throw new Error('XLIFF dosyasında <source> segmenti bulunamadı.');
+    throw new Error(
+      'XLIFF dosyasında çevrilebilir <source> segmenti bulunamadı.'
+    );
   }
 
   return {
@@ -655,7 +903,10 @@ async function importXliffFile(file: File): Promise<ImportedProjectPayload> {
   };
 }
 
-function exportXliffProject(project: Project, segments: Segment[]): void {
+async function exportXliffProject(
+  project: Project,
+  segments: Segment[]
+): Promise<SaveFileResult> {
   const info = project.importedFile;
   if (!info || info.format !== 'xliff' || !info.originalPayload) {
     throw new Error('Orijinal XLIFF içeriği bulunamadı.');
@@ -663,34 +914,48 @@ function exportXliffProject(project: Project, segments: Segment[]): void {
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(info.originalPayload, 'application/xml');
+  if (doc.querySelector('parsererror') || !doc.documentElement) {
+    throw new Error('Orijinal XLIFF XML şablonu ayrıştırılamadı.');
+  }
+
   const ns = doc.documentElement.namespaceURI;
+  const prefix = doc.documentElement.prefix;
+  const targetTagName = prefix ? `${prefix}:target` : 'target';
 
   const createTargetEl = (text: string) => {
     const el = ns
-      ? doc.createElementNS(ns, 'target')
+      ? doc.createElementNS(ns, targetTagName)
       : doc.createElement('target');
     el.textContent = text;
     return el;
   };
 
-  const transUnits = Array.from(doc.getElementsByTagName('trans-unit'));
+  const transUnits = getElementsByLocalName(doc, 'trans-unit');
   if (transUnits.length > 0) {
-    const byId = new Map<string, Element>();
-    transUnits.forEach((tu, idx) =>
-      byId.set(tu.getAttribute('id') ?? String(idx), tu)
-    );
+    const byIdFallback = new Map<string, Element>();
+    transUnits.forEach((tu, idx) => {
+      const id = tu.getAttribute('id') ?? String(idx + 1);
+      if (!byIdFallback.has(id)) {
+        byIdFallback.set(id, tu);
+      }
+    });
 
     for (const seg of segments) {
-      const unitId = seg.meta?.unitId;
-      if (!unitId) continue;
-      const tu = byId.get(unitId);
+      const orderIdx = seg.meta?.xliffOrderIndex;
+      const tu =
+        orderIdx !== undefined && transUnits[orderIdx]
+          ? transUnits[orderIdx]
+          : seg.meta?.unitId
+            ? byIdFallback.get(seg.meta.unitId)
+            : undefined;
       if (!tu) continue;
+
       const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
-      const existingTarget = tu.getElementsByTagName('target')[0];
+      const existingTarget = getFirstChildByLocalName(tu, 'target');
       if (existingTarget) {
         existingTarget.textContent = finalText;
       } else {
-        const srcEl = tu.getElementsByTagName('source')[0];
+        const srcEl = getFirstChildByLocalName(tu, 'source');
         const newTarget = createTargetEl(finalText);
         if (srcEl && srcEl.nextSibling) {
           tu.insertBefore(newTarget, srcEl.nextSibling);
@@ -700,29 +965,37 @@ function exportXliffProject(project: Project, segments: Segment[]): void {
       }
     }
   } else {
-    const xliffSegments = Array.from(doc.getElementsByTagName('segment'));
-    xliffSegments.forEach((segEl, idx) => {
-      const parentUnitId =
-        segEl.parentElement?.getAttribute('id') ?? String(idx);
-      const key = `${parentUnitId}:${idx}`;
-      const match = segments.find((s) => s.meta?.unitId === key);
-      if (!match) return;
-      const finalText =
-        match.target.trim().length > 0 ? match.target : match.source;
-      const existingTarget = segEl.getElementsByTagName('target')[0];
+    const xliffSegments = getElementsByLocalName(doc, 'segment');
+    for (const seg of segments) {
+      const orderIdx = seg.meta?.xliffOrderIndex;
+      const segEl =
+        orderIdx !== undefined && xliffSegments[orderIdx]
+          ? xliffSegments[orderIdx]
+          : xliffSegments.find((el, idx) => {
+              const parentId =
+                el.parentElement?.getAttribute('id') ?? String(idx + 1);
+              return seg.meta?.unitId === `${parentId}:${idx}`;
+            });
+      if (!segEl) continue;
+
+      const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
+      const existingTarget = getFirstChildByLocalName(segEl, 'target');
       if (existingTarget) {
         existingTarget.textContent = finalText;
       } else {
         segEl.appendChild(createTargetEl(finalText));
       }
-    });
+    }
   }
 
   const serializer = new XMLSerializer();
   const outXml = serializer.serializeToString(doc);
   const ext = info.fileName.toLowerCase().endsWith('.xlf') ? 'xlf' : 'xliff';
-  const blob = new Blob([outXml], { type: 'application/xml;charset=utf-8' });
-  triggerBlobDownload(buildTranslatedFileName(info.fileName, ext), blob);
+  return saveExportedFile(
+    buildTranslatedFileName(info.fileName, ext),
+    outXml,
+    'application/xml;charset=utf-8'
+  );
 }
 
 /* ==========================================================================
@@ -732,10 +1005,20 @@ function exportXliffProject(project: Project, segments: Segment[]): void {
 export async function importTranslationFile(
   file: File
 ): Promise<ImportedProjectPayload> {
+  if (!file) {
+    throw new Error('İçe aktarılacak dosya seçilmedi.');
+  }
+
   const format = detectFileFormat(file.name);
   if (!format) {
     throw new Error(
       `Desteklenmeyen dosya biçimi: "${file.name}". Desteklenen formatlar: .docx, .srt, .json, .xliff / .xlf`
+    );
+  }
+
+  if (file.size === 0) {
+    throw new Error(
+      `Yüklenen "${file.name}" dosyası boş (0 bayt). Lütfen geçerli içerik barındıran bir dosya seçin.`
     );
   }
 
@@ -754,7 +1037,7 @@ export async function importTranslationFile(
 export async function exportOriginalFormat(
   project: Project,
   segments: Segment[]
-): Promise<void> {
+): Promise<SaveFileResult> {
   const format = project.importedFile?.format;
   if (!format) {
     throw new Error('Bu proje dışa aktarılacak orijinal bir dosya içermiyor.');
@@ -762,16 +1045,12 @@ export async function exportOriginalFormat(
 
   switch (format) {
     case 'docx':
-      await exportDocxProject(project, segments);
-      break;
+      return exportDocxProject(project, segments);
     case 'srt':
-      exportSrtProject(project, segments);
-      break;
+      return exportSrtProject(project, segments);
     case 'json':
-      exportJsonProject(project, segments);
-      break;
+      return exportJsonProject(project, segments);
     case 'xliff':
-      exportXliffProject(project, segments);
-      break;
+      return exportXliffProject(project, segments);
   }
 }

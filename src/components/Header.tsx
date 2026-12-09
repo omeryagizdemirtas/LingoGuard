@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  Award,
   Check,
   ChevronDown,
   Copy,
@@ -40,6 +41,7 @@ interface HeaderProps {
   onDownloadTxt: () => void;
   onDownloadMarkdown: () => void;
   onDownloadCsv: () => void;
+  onDownloadMqmHtml: () => void;
 }
 
 const FORMAT_EXT_LABEL: Record<ImportedFileFormat, string> = {
@@ -69,6 +71,7 @@ export function Header({
   onDownloadTxt,
   onDownloadMarkdown,
   onDownloadCsv,
+  onDownloadMqmHtml,
 }: HeaderProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -117,7 +120,7 @@ export function Header({
               CAT + QA Studio
             </span>
             <span className="rounded border border-slate-700/80 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-              v0.6.0
+              v1.0.0
             </span>
           </div>
         </div>
@@ -315,6 +318,19 @@ export function Header({
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 text-amber-400" />
                   <span>QA Raporunu İndir (.csv)</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasQaReport}
+                  onClick={() => {
+                    onDownloadMqmHtml();
+                    setExportOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Award className="h-3.5 w-3.5 text-indigo-400" />
+                  <span>MQM QA Sertifikası (.html / PDF)</span>
                 </button>
               </div>
             )}

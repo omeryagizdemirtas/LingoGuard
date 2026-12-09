@@ -38,31 +38,38 @@ function saveLocalEntries(entries: StoredTmEntry[]): void {
   }
 }
 
-function levenshteinDistance(a: string[], b: string[]): number {
+function levenshteinBounded(
+  a: string[],
+  b: string[],
+  maxDist: number
+): number | null {
   const m = a.length;
   const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
+  if (Math.abs(m - n) > maxDist) return null;
+  if (m === 0) return n <= maxDist ? n : null;
+  if (n === 0) return m <= maxDist ? m : null;
 
   let prev = Array.from({ length: n + 1 }, (_, i) => i);
   let curr = new Array<number>(n + 1).fill(0);
 
   for (let i = 0; i < m; i++) {
     curr[0] = i + 1;
+    let rowMin = curr[0];
     for (let j = 0; j < n; j++) {
       const cost = a[i] === b[j] ? 0 : 1;
-      curr[j + 1] = Math.min(prev[j + 1] + 1, curr[j] + 1, prev[j] + cost);
+      const val = Math.min(prev[j + 1] + 1, curr[j] + 1, prev[j] + cost);
+      curr[j + 1] = val;
+      if (val < rowMin) rowMin = val;
     }
+    if (rowMin > maxDist) return null;
     [prev, curr] = [curr, prev];
   }
 
-  return prev[n];
+  return prev[n] <= maxDist ? prev[n] : null;
 }
 
 function tokenizeWords(norm: string): string[] {
-  return norm
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((w) => w.length > 0);
+  return norm.split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 0);
 }
 
 function wordSorensenDice(aWords: string[], bWords: string[]): number {
@@ -86,26 +93,45 @@ function wordSorensenDice(aWords: string[], bWords: string[]): number {
   return (2 * intersection) / (aWords.length + bWords.length);
 }
 
-function computeSimilarityScore(queryNorm: string, candidateNorm: string): number {
+function computeSimilarityScore(
+  queryNorm: string,
+  qChars: string[],
+  qWords: string[],
+  candidateNorm: string,
+  minScore: number
+): number {
   if (!queryNorm || !candidateNorm) return 0;
   if (queryNorm === candidateNorm) return 100;
 
-  const qChars = Array.from(queryNorm);
   const cChars = Array.from(candidateNorm);
   const maxLen = Math.max(qChars.length, cChars.length);
   const minLen = Math.min(qChars.length, cChars.length);
 
-  if (maxLen > 0 && minLen / maxLen < 0.35) {
+  if (maxLen === 0) return 0;
+  const lenRatio = minLen / maxLen;
+  if (lenRatio < 0.35) return 0;
+
+  const minRequiredBlended = Math.max(0, minScore - 0.5);
+  if ((0.65 * lenRatio + 0.35) * 100 < minRequiredBlended) {
     return 0;
   }
 
-  const dist = levenshteinDistance(qChars, cChars);
-  const charSim = 1 - dist / maxLen;
-  const diceSim = wordSorensenDice(
-    tokenizeWords(queryNorm),
-    tokenizeWords(candidateNorm)
-  );
+  const diceSim = wordSorensenDice(qWords, tokenizeWords(candidateNorm));
+  if ((0.65 * lenRatio + 0.35 * diceSim) * 100 < minRequiredBlended) {
+    return 0;
+  }
 
+  const minCharSim = Math.max(
+    0,
+    (minRequiredBlended / 100 - 0.35 * diceSim) / 0.65
+  );
+  if (minCharSim > 1) return 0;
+
+  const maxDist = Math.floor((1 - minCharSim) * maxLen + 1e-9);
+  const dist = levenshteinBounded(qChars, cChars, maxDist);
+  if (dist === null) return 0;
+
+  const charSim = 1 - dist / maxLen;
   const blended = Math.round((0.65 * charSim + 0.35 * diceSim) * 100);
   return Math.max(0, Math.min(99, blended));
 }
@@ -157,7 +183,7 @@ export async function upsertTmEntry(
   }
 
   const nextId =
-    entries.length > 0 ? Math.max(...entries.map((e) => e.id)) + 1 : 1;
+    entries.length > 0 ? entries.reduce((mx, e) => Math.max(mx, e.id), 0) + 1 : 1;
   const created: StoredTmEntry = {
     id: nextId,
     source_text: src,
@@ -181,7 +207,9 @@ export async function bulkUpsertTmEntries(
       target_text: item.target_text.trim(),
       project_name: item.project_name.trim() || 'TMX İçe Aktarım',
     }))
-    .filter((item) => item.source_text.length > 0 && item.target_text.length > 0);
+    .filter(
+      (item) => item.source_text.length > 0 && item.target_text.length > 0
+    );
 
   if (valid.length === 0) return 0;
 
@@ -191,7 +219,7 @@ export async function bulkUpsertTmEntries(
 
   const entries = loadLocalEntries();
   let nextId =
-    entries.length > 0 ? Math.max(...entries.map((e) => e.id)) + 1 : 1;
+    entries.length > 0 ? entries.reduce((mx, e) => Math.max(mx, e.id), 0) + 1 : 1;
   const byNorm = new Map<string, number>();
   entries.forEach((e, idx) => byNorm.set(e.source_norm, idx));
   const now = Date.now();
@@ -242,10 +270,18 @@ export async function searchTmFuzzy(
   }
 
   const entries = loadLocalEntries();
+  const qChars = Array.from(queryNorm);
+  const qWords = tokenizeWords(queryNorm);
   const matches: TmMatch[] = [];
 
   for (const entry of entries) {
-    const score = computeSimilarityScore(queryNorm, entry.source_norm);
+    const score = computeSimilarityScore(
+      queryNorm,
+      qChars,
+      qWords,
+      entry.source_norm,
+      minScore
+    );
     if (score >= minScore) {
       matches.push({ ...stripNorm(entry), score });
     }
@@ -253,6 +289,56 @@ export async function searchTmFuzzy(
 
   matches.sort((a, b) => b.score - a.score || b.updated_at - a.updated_at);
   return matches.slice(0, limit);
+}
+
+export async function batchBestTmScores(
+  queries: string[],
+  minScore = 60
+): Promise<number[]> {
+  if (queries.length === 0) return [];
+
+  if (isTauriRuntime()) {
+    return invoke<number[]>('tm_batch_best_scores', {
+      queries,
+      minScore,
+    });
+  }
+
+  const entries = loadLocalEntries();
+  if (entries.length === 0) {
+    return queries.map(() => 0);
+  }
+
+  const norms = entries.map((e) => e.source_norm);
+  const exactSet = new Set(norms);
+  const memo = new Map<string, number>();
+
+  return queries.map((q) => {
+    const qNorm = normalizeTmText(q);
+    if (!qNorm) return 0;
+    const cached = memo.get(qNorm);
+    if (cached !== undefined) return cached;
+
+    if (exactSet.has(qNorm)) {
+      const s = 100 >= minScore ? 100 : 0;
+      memo.set(qNorm, s);
+      return s;
+    }
+
+    const qChars = Array.from(qNorm);
+    const qWords = tokenizeWords(qNorm);
+    let best = 0;
+    for (const cand of norms) {
+      const dynamicMin = Math.max(minScore, best + 1);
+      const s = computeSimilarityScore(qNorm, qChars, qWords, cand, dynamicMin);
+      if (s > best) {
+        best = s;
+        if (best >= 99) break;
+      }
+    }
+    memo.set(qNorm, best);
+    return best;
+  });
 }
 
 export async function searchTmConcordance(
@@ -273,7 +359,7 @@ export async function searchTmConcordance(
   const results: TmEntry[] = [];
   for (const entry of entries) {
     if (
-      normalizeTmText(entry.source_text).includes(needle) ||
+      entry.source_norm.includes(needle) ||
       normalizeTmText(entry.target_text).includes(needle)
     ) {
       results.push(stripNorm(entry));

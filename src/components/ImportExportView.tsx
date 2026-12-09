@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  Award,
   Copy,
   Download,
   FileCheck2,
@@ -33,6 +34,7 @@ interface ImportExportViewProps {
   onDownloadTxt: () => void;
   onDownloadMarkdown: () => void;
   onDownloadCsv: () => void;
+  onDownloadMqmHtml: () => void;
 }
 
 export function ImportExportView({
@@ -55,6 +57,7 @@ export function ImportExportView({
   onDownloadTxt,
   onDownloadMarkdown,
   onDownloadCsv,
+  onDownloadMqmHtml,
 }: ImportExportViewProps) {
   return (
     <div className="space-y-5">
@@ -349,6 +352,23 @@ export function ImportExportView({
               </p>
               <p className="mt-0.5 text-[11px] text-slate-400">
                 Excel uyumlu UTF-8 BOM tablo çıktısı.
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasQaReport}
+            onClick={onDownloadMqmHtml}
+            className="flex items-start gap-3 rounded-xl border border-slate-800 bg-[#0D1322] p-3.5 text-left transition hover:border-indigo-500/40 hover:bg-slate-800/60 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Award className="mt-0.5 h-5 w-5 shrink-0 text-indigo-400" />
+            <div>
+              <p className="text-xs font-semibold text-slate-100">
+                MQM QA Sertifikası (.html / PDF)
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Yazdırılabilir kalite puanı sertifikası ve PDF raporu.
               </p>
             </div>
           </button>

@@ -1,10 +1,12 @@
+mod export;
 mod tm;
 
+use export::save_export_file;
 use std::sync::Mutex;
 use tauri::Manager;
 use tm::{
-    init_database, tm_bulk_upsert, tm_count, tm_delete, tm_list_all, tm_search_concordance,
-    tm_search_fuzzy, tm_upsert, TmState,
+    init_database, tm_batch_best_scores, tm_bulk_upsert, tm_count, tm_delete, tm_list_all,
+    tm_search_concordance, tm_search_fuzzy, tm_upsert, TmState,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -33,10 +35,12 @@ pub fn run() {
             tm_upsert,
             tm_bulk_upsert,
             tm_search_fuzzy,
+            tm_batch_best_scores,
             tm_search_concordance,
             tm_list_all,
             tm_count,
             tm_delete,
+            save_export_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");

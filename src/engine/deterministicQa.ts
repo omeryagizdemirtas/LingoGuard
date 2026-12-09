@@ -105,6 +105,43 @@ function escapeRegex(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const MONTH_PATTERN = Object.keys(MONTH_MAP)
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegex)
+  .join('|');
+
+const TR_MONTH_KEYS = new Set([
+  'ocak',
+  'şubat',
+  'subat',
+  'mart',
+  'nisan',
+  'mayıs',
+  'mayis',
+  'haziran',
+  'temmuz',
+  'ağustos',
+  'agustos',
+  'eylül',
+  'eylul',
+  'ekim',
+  'kasım',
+  'kasim',
+  'aralık',
+  'aralik',
+]);
+
+const ISO_DATE_RE = /\b(\d{4})([-/.])(\d{1,2})\2(\d{1,2})\b/g;
+const EN_NAMED_DATE_RE = new RegExp(
+  `(?<![\\p{L}\\p{N}])(${MONTH_PATTERN})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,\\s*|\\s+)(\\d{4})(?![\\p{L}\\p{N}])`,
+  'giu'
+);
+const DMY_NAMED_DATE_RE = new RegExp(
+  `(?<![\\p{L}\\p{N}])(\\d{1,2})\\s+(${MONTH_PATTERN})\\.?\\s+(\\d{4})(?![\\p{L}\\p{N}])`,
+  'giu'
+);
+const NUMERIC_DATE_RE = /\b(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})\b/g;
+
 function normalizeYear(rawYear: number): number {
   if (rawYear < 100) {
     return rawYear >= 70 ? 1900 + rawYear : 2000 + rawYear;
@@ -127,8 +164,7 @@ function extractDates(text: string): ExtractedDate[] {
   };
 
   // 1. ISO dates: YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
-  const isoRe = /\b(\d{4})([-/.])(\d{1,2})\2(\d{1,2})\b/g;
-  for (const m of text.matchAll(isoRe)) {
+  for (const m of text.matchAll(ISO_DATE_RE)) {
     const start = m.index ?? 0;
     addMatch({
       raw: m[0],
@@ -142,16 +178,7 @@ function extractDates(text: string): ExtractedDate[] {
   }
 
   // 2. Named Month DD, YYYY (e.g., "May 14, 2026" or "May 14th, 2026")
-  const monthPattern = Object.keys(MONTH_MAP)
-    .sort((a, b) => b.length - a.length)
-    .map(escapeRegex)
-    .join('|');
-
-  const enNamedRe = new RegExp(
-    `(?<![\\p{L}\\p{N}])(${monthPattern})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,\\s*|\\s+)(\\d{4})(?![\\p{L}\\p{N}])`,
-    'giu'
-  );
-  for (const m of text.matchAll(enNamedRe)) {
+  for (const m of text.matchAll(EN_NAMED_DATE_RE)) {
     const month = MONTH_MAP[m[1].toLocaleLowerCase('tr-TR')];
     if (!month) continue;
     const start = m.index ?? 0;
@@ -167,35 +194,11 @@ function extractDates(text: string): ExtractedDate[] {
   }
 
   // 3. DD Month YYYY (e.g., "14 Mayıs 2026", "14 May 2026")
-  const dmyNamedRe = new RegExp(
-    `(?<![\\p{L}\\p{N}])(\\d{1,2})\\s+(${monthPattern})\\.?\\s+(\\d{4})(?![\\p{L}\\p{N}])`,
-    'giu'
-  );
-  for (const m of text.matchAll(dmyNamedRe)) {
+  for (const m of text.matchAll(DMY_NAMED_DATE_RE)) {
     const monthKey = m[2].toLocaleLowerCase('tr-TR');
     const month = MONTH_MAP[monthKey];
     if (!month) continue;
     const start = m.index ?? 0;
-    const isTr = [
-      'ocak',
-      'şubat',
-      'subat',
-      'mart',
-      'nisan',
-      'mayıs',
-      'mayis',
-      'haziran',
-      'temmuz',
-      'ağustos',
-      'agustos',
-      'eylül',
-      'eylul',
-      'ekim',
-      'kasım',
-      'kasim',
-      'aralık',
-      'aralik',
-    ].includes(monthKey);
     addMatch({
       raw: m[0],
       start,
@@ -203,13 +206,12 @@ function extractDates(text: string): ExtractedDate[] {
       year: Number(m[3]),
       month,
       day: Number(m[1]),
-      style: isTr ? 'tr-named' : 'en-named',
+      style: TR_MONTH_KEYS.has(monthKey) ? 'tr-named' : 'en-named',
     });
   }
 
   // 4. Numeric DMY or MDY: DD/MM/YYYY, MM/DD/YYYY, DD.MM.YYYY, DD-MM-YYYY
-  const numericDateRe = /\b(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})\b/g;
-  for (const m of text.matchAll(numericDateRe)) {
+  for (const m of text.matchAll(NUMERIC_DATE_RE)) {
     const start = m.index ?? 0;
     const p1 = Number(m[1]);
     const p2 = Number(m[3]);
@@ -354,35 +356,50 @@ function replaceAtSpan(text: string, start: number, end: number, replacement: st
   return text.slice(0, start) + replacement + text.slice(end);
 }
 
-function hasSourceTerm(sourceText: string, term: string): boolean {
-  const escaped = escapeRegex(term.trim());
-  const re = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'iu');
-  return re.test(sourceText);
+interface CompiledGlossaryRule {
+  term: GlossaryTerm;
+  sourceRe: RegExp | null;
+  targetStemRegexes: RegExp[];
 }
 
-function hasTargetTerm(targetText: string, term: string): boolean {
-  const normalizedTarget = targetText.toLocaleLowerCase('tr-TR');
-  const normalizedTerm = term.trim().toLocaleLowerCase('tr-TR');
-  if (!normalizedTerm) return true;
+const SOFTENING_MAP: Record<string, string> = {
+  k: 'ğ',
+  p: 'b',
+  ç: 'c',
+  t: 'd',
+};
 
-  // Build candidate stems allowing Turkish consonant mutation on the last letter
-  const candidates = [normalizedTerm];
-  const lastChar = normalizedTerm.slice(-1);
-  const softeningMap: Record<string, string> = {
-    k: 'ğ',
-    p: 'b',
-    ç: 'c',
-    t: 'd',
-  };
-  if (normalizedTerm.length >= 4 && softeningMap[lastChar]) {
-    candidates.push(normalizedTerm.slice(0, -1) + softeningMap[lastChar]);
-  }
+function compileGlossaryRules(
+  glossaryTerms: GlossaryTerm[]
+): CompiledGlossaryRule[] {
+  return glossaryTerms.map((term) => {
+    const srcTrim = term.source.trim();
+    const sourceRe = srcTrim
+      ? new RegExp(
+          `(?<![\\p{L}\\p{N}])${escapeRegex(srcTrim)}(?![\\p{L}\\p{N}])`,
+          'iu'
+        )
+      : null;
 
-  return candidates.some((cand) => {
-    const escaped = escapeRegex(cand);
-    // Require start word boundary, allow Turkish suffixes after the term
-    const re = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, 'u');
-    return re.test(normalizedTarget);
+    const normalizedTerm = term.target.trim().toLocaleLowerCase('tr-TR');
+    const stems: string[] = [];
+    if (normalizedTerm) {
+      stems.push(normalizedTerm);
+      const lastChar = normalizedTerm.slice(-1);
+      if (normalizedTerm.length >= 4 && SOFTENING_MAP[lastChar]) {
+        stems.push(normalizedTerm.slice(0, -1) + SOFTENING_MAP[lastChar]);
+      }
+    }
+
+    const targetStemRegexes = stems.map(
+      (cand) => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(cand)}`, 'u')
+    );
+
+    return {
+      term,
+      sourceRe,
+      targetStemRegexes,
+    };
   });
 }
 
@@ -415,6 +432,9 @@ export function runDeterministicQa(
   let issueCounter = 1;
 
   const nextId = () => `det-${issueCounter++}`;
+  const compiledGlossary = qaSettings.checkGlossary
+    ? compileGlossaryRules(glossaryTerms)
+    : [];
 
   for (const segment of segments) {
     const src = segment.source.trim();
@@ -621,58 +641,57 @@ export function runDeterministicQa(
     }
 
     // 4. Glossary Violation & Forbidden Term Checks
-    if (qaSettings.checkGlossary)
-    for (const term of glossaryTerms) {
-      // 4a. Forbidden Term Check (Critical!)
-      if (term.forbidden) {
-        const sourceApplies =
-          !term.source.trim() || hasSourceTerm(src, term.source);
-        if (sourceApplies && term.target.trim() && hasTargetTerm(tgt, term.target)) {
-          const noteSuffix = term.note ? ` Not: ${term.note}` : '';
+    if (qaSettings.checkGlossary && compiledGlossary.length > 0) {
+      const normalizedTgtLower = tgt.toLocaleLowerCase('tr-TR');
+      for (const rule of compiledGlossary) {
+        const { term, sourceRe, targetStemRegexes } = rule;
+        if (targetStemRegexes.length === 0) continue;
+
+        const hasTarget = targetStemRegexes.some((re) =>
+          re.test(normalizedTgtLower)
+        );
+
+        // 4a. Forbidden Term Check (Critical!)
+        if (term.forbidden) {
+          const sourceApplies = !sourceRe || sourceRe.test(src);
+          if (sourceApplies && hasTarget) {
+            const noteSuffix = term.note ? ` Not: ${term.note}` : '';
+            issues.push({
+              id: nextId(),
+              segmentId: segment.id,
+              segmentIndex: segment.index,
+              engine: 'deterministic',
+              category: 'forbidden_term',
+              categoryLabel: CATEGORY_LABELS.forbidden_term,
+              severity: 'critical',
+              title: `Yasaklı terim kullanımı: "${term.target}"`,
+              description: `Hedef çeviride [${term.domain}] alanı için yasaklı olarak işaretlenen "${term.target}" ifadesi geçiyor.${noteSuffix}`,
+            });
+          }
+          continue;
+        }
+
+        // 4b. Approved Term Compliance Check
+        if (sourceRe && sourceRe.test(src) && !hasTarget) {
+          let suggestedFix: string | undefined;
+          if (sourceRe.test(segment.target)) {
+            suggestedFix = segment.target.replace(sourceRe, term.target);
+          }
+
+          const noteSuffix = term.note ? ` (${term.note})` : '';
           issues.push({
             id: nextId(),
             segmentId: segment.id,
             segmentIndex: segment.index,
             engine: 'deterministic',
-            category: 'forbidden_term',
-            categoryLabel: CATEGORY_LABELS.forbidden_term,
-            severity: 'critical',
-            title: `Yasaklı terim kullanımı: "${term.target}"`,
-            description: `Hedef çeviride [${term.domain}] alanı için yasaklı olarak işaretlenen "${term.target}" ifadesi geçiyor.${noteSuffix}`,
+            category: 'glossary_violation',
+            categoryLabel: CATEGORY_LABELS.glossary_violation,
+            severity: 'warning',
+            title: `Terimce ihlali: "${term.source}"`,
+            description: `Kaynak metinde "${term.source}" terimi geçiyor; [${term.domain}] terimcesine göre hedefte "${term.target}" karşılığı kullanılmalı ancak bulunamadı.${noteSuffix}`,
+            suggestedFix,
           });
         }
-        continue;
-      }
-
-      // 4b. Approved Term Compliance Check
-      if (
-        term.source.trim() &&
-        term.target.trim() &&
-        hasSourceTerm(src, term.source) &&
-        !hasTargetTerm(tgt, term.target)
-      ) {
-        let suggestedFix: string | undefined;
-        const untranslatedRe = new RegExp(
-          `(?<![\\p{L}\\p{N}])${escapeRegex(term.source)}(?![\\p{L}\\p{N}])`,
-          'iu'
-        );
-        if (untranslatedRe.test(segment.target)) {
-          suggestedFix = segment.target.replace(untranslatedRe, term.target);
-        }
-
-        const noteSuffix = term.note ? ` (${term.note})` : '';
-        issues.push({
-          id: nextId(),
-          segmentId: segment.id,
-          segmentIndex: segment.index,
-          engine: 'deterministic',
-          category: 'glossary_violation',
-          categoryLabel: CATEGORY_LABELS.glossary_violation,
-          severity: 'warning',
-          title: `Terimce ihlali: "${term.source}"`,
-          description: `Kaynak metinde "${term.source}" terimi geçiyor; [${term.domain}] terimcesine göre hedefte "${term.target}" karşılığı kullanılmalı ancak bulunamadı.${noteSuffix}`,
-          suggestedFix,
-        });
       }
     }
 

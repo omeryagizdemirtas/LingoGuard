@@ -1,12 +1,21 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { GlossaryTerm } from '../types/qa';
 import { extractTags, type TagMatch } from '../utils/tagUtils';
 
+export interface CompiledGlossaryHighlighter {
+  regex: RegExp;
+  approvedByKey: Map<string, GlossaryTerm>;
+  anyByKey: Map<string, GlossaryTerm>;
+  forbiddenByKey: Map<string, string[]>;
+}
+
 interface HighlightedSourceTextProps {
   text: string;
-  glossaryTerms: GlossaryTerm[];
-  onInsertTerm: (targetTerm: string) => void;
-  onInsertTag: (tag: string) => void;
+  compiledGlossary?: CompiledGlossaryHighlighter | null;
+  glossaryTerms?: GlossaryTerm[];
+  segmentId: string;
+  onInsertTerm: (segmentId: string, targetTerm: string) => void;
+  onInsertTag: (segmentId: string, tag: string) => void;
 }
 
 type RenderPart =
@@ -23,35 +32,14 @@ function escapeRegex(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function getTagBadgeClasses(kind: TagMatch['kind']): string {
-  switch (kind) {
-    case 'docx':
-      return 'border-cyan-500/50 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/35';
-    case 'html':
-      return 'border-fuchsia-500/50 bg-fuchsia-500/20 text-fuchsia-200 hover:bg-fuchsia-500/35';
-    case 'placeholder':
-      return 'border-amber-500/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/35';
-    case 'printf':
-      return 'border-orange-500/50 bg-orange-500/20 text-orange-200 hover:bg-orange-500/35';
-    case 'escape':
-      return 'border-sky-500/50 bg-sky-500/20 text-sky-200 hover:bg-sky-500/35';
-  }
-}
-
-function splitGlossaryTerms(
-  plainText: string,
+export function compileGlossaryHighlighter(
   glossaryTerms: GlossaryTerm[]
-): RenderPart[] {
-  if (!plainText || glossaryTerms.length === 0) {
-    return plainText ? [{ type: 'text', content: plainText }] : [];
-  }
+): CompiledGlossaryHighlighter | null {
+  if (!glossaryTerms || glossaryTerms.length === 0) return null;
 
   const withSource = glossaryTerms.filter((t) => t.source.trim().length > 0);
-  if (withSource.length === 0) {
-    return [{ type: 'text', content: plainText }];
-  }
+  if (withSource.length === 0) return null;
 
-  // Group approved term + any forbidden alternatives sharing the same source term
   const approvedByKey = new Map<string, GlossaryTerm>();
   const forbiddenByKey = new Map<string, string[]>();
   const anyByKey = new Map<string, GlossaryTerm>();
@@ -73,18 +61,52 @@ function splitGlossaryTerms(
     (a, b) => b.source.length - a.source.length
   );
 
+  if (uniqueSources.length === 0) return null;
+
   const pattern = uniqueSources
     .map((t) => escapeRegex(t.source.trim()))
     .join('|');
+
   const regex = new RegExp(
     `(?<![\\p{L}\\p{N}])(${pattern})(?![\\p{L}\\p{N}])`,
     'giu'
   );
 
+  return {
+    regex,
+    approvedByKey,
+    anyByKey,
+    forbiddenByKey,
+  };
+}
+
+function getTagBadgeClasses(kind: TagMatch['kind']): string {
+  switch (kind) {
+    case 'docx':
+      return 'border-cyan-500/50 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/35';
+    case 'html':
+      return 'border-fuchsia-500/50 bg-fuchsia-500/20 text-fuchsia-200 hover:bg-fuchsia-500/35';
+    case 'placeholder':
+      return 'border-amber-500/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/35';
+    case 'printf':
+      return 'border-orange-500/50 bg-orange-500/20 text-orange-200 hover:bg-orange-500/35';
+    case 'escape':
+      return 'border-sky-500/50 bg-sky-500/20 text-sky-200 hover:bg-sky-500/35';
+  }
+}
+
+function splitGlossaryTermsWithCompiled(
+  plainText: string,
+  compiled: CompiledGlossaryHighlighter | null
+): RenderPart[] {
+  if (!plainText || !compiled) {
+    return plainText ? [{ type: 'text', content: plainText }] : [];
+  }
+
   const parts: RenderPart[] = [];
   let lastIndex = 0;
 
-  for (const match of plainText.matchAll(regex)) {
+  for (const match of plainText.matchAll(compiled.regex)) {
     const matchIndex = match.index ?? 0;
     const matchedText = match[0];
 
@@ -96,13 +118,14 @@ function splitGlossaryTerms(
     }
 
     const key = matchedText.toLocaleLowerCase('tr-TR');
-    const chosenTerm = approvedByKey.get(key) ?? anyByKey.get(key);
+    const chosenTerm =
+      compiled.approvedByKey.get(key) ?? compiled.anyByKey.get(key);
     if (chosenTerm) {
       parts.push({
         type: 'term',
         content: matchedText,
         term: chosenTerm,
-        forbiddenAlternatives: forbiddenByKey.get(key) ?? [],
+        forbiddenAlternatives: compiled.forbiddenByKey.get(key) ?? [],
       });
     } else {
       parts.push({ type: 'text', content: matchedText });
@@ -118,17 +141,24 @@ function splitGlossaryTerms(
   return parts;
 }
 
-export function HighlightedSourceText({
+export const HighlightedSourceText = memo(function HighlightedSourceText({
   text,
+  compiledGlossary,
   glossaryTerms,
+  segmentId,
   onInsertTerm,
   onInsertTag,
 }: HighlightedSourceTextProps) {
+  const effectiveCompiled = useMemo(() => {
+    if (compiledGlossary !== undefined) return compiledGlossary;
+    return glossaryTerms ? compileGlossaryHighlighter(glossaryTerms) : null;
+  }, [compiledGlossary, glossaryTerms]);
+
   const parts = useMemo<RenderPart[]>(() => {
     if (!text) return [];
     const tags = extractTags(text);
     if (tags.length === 0) {
-      return splitGlossaryTerms(text, glossaryTerms);
+      return splitGlossaryTermsWithCompiled(text, effectiveCompiled);
     }
 
     const result: RenderPart[] = [];
@@ -137,7 +167,10 @@ export function HighlightedSourceText({
     for (const t of tags) {
       if (t.start > cursor) {
         result.push(
-          ...splitGlossaryTerms(text.slice(cursor, t.start), glossaryTerms)
+          ...splitGlossaryTermsWithCompiled(
+            text.slice(cursor, t.start),
+            effectiveCompiled
+          )
         );
       }
       result.push({ type: 'tag', content: t.tag, kind: t.kind });
@@ -145,11 +178,13 @@ export function HighlightedSourceText({
     }
 
     if (cursor < text.length) {
-      result.push(...splitGlossaryTerms(text.slice(cursor), glossaryTerms));
+      result.push(
+        ...splitGlossaryTermsWithCompiled(text.slice(cursor), effectiveCompiled)
+      );
     }
 
     return result;
-  }, [text, glossaryTerms]);
+  }, [text, effectiveCompiled]);
 
   return (
     <span className="whitespace-pre-wrap">
@@ -162,7 +197,7 @@ export function HighlightedSourceText({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onInsertTag(part.content);
+                  onInsertTag(segmentId, part.content);
                 }}
                 title={`Etiket: ${part.content} (Hedef imlece eklemek için tıklayın)`}
                 className={`inline-flex cursor-pointer items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold leading-none transition ${getTagBadgeClasses(
@@ -201,7 +236,7 @@ export function HighlightedSourceText({
                 onClick={(e) => {
                   e.stopPropagation();
                   if (!isOnlyForbidden) {
-                    onInsertTerm(targetTerm);
+                    onInsertTerm(segmentId, targetTerm);
                   }
                 }}
                 title={tooltipTitle}
@@ -257,4 +292,4 @@ export function HighlightedSourceText({
       })}
     </span>
   );
-}
+});

@@ -1,11 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "enables the default permissions",
+  "description": "Least-privilege capability for LingoGuard main window (custom SQLite TM and native file save IPC commands only)",
   "windows": [
     "main"
   ],
   "permissions": [
-    "core:default"
+    "core:app:allow-name",
+    "core:app:allow-version",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

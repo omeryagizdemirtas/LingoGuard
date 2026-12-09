@@ -1,5 +1,7 @@
 export type SegmentationMode = 'auto' | 'line';
 
+export type SettingsTab = 'qa-editor' | 'ai-api';
+
 export type Severity = 'critical' | 'warning' | 'suggestion';
 
 export type IssueEngine = 'deterministic' | 'ai';
@@ -67,9 +69,11 @@ export interface SegmentMeta {
   durationSec?: number;
   // JSON metadata
   keyPath?: string;
+  jsonPath?: Array<string | number>;
   // XLIFF metadata
   unitId?: string;
   xliffVersion?: '1.2' | '2.0';
+  xliffOrderIndex?: number;
 }
 
 export interface ImportedFileInfo {

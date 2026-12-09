@@ -1,5 +1,10 @@
-import { searchTmFuzzy } from '../services/tmService';
+import { batchBestTmScores } from '../services/tmService';
 import type { CurrencyCode, Segment } from '../types/qa';
+import {
+  saveExportedFile,
+  slugifyFileName,
+  type SaveFileResult,
+} from './downloadUtils';
 
 export type MatchBucketKey =
   | 'repetition'
@@ -73,6 +78,7 @@ export async function analyzeProjectSegments(
   };
 
   const seenNormalizedSources = new Set<string>();
+  const uniqueEntries: Array<{ rawSrc: string; words: number }> = [];
 
   for (const seg of segments) {
     const rawSrc = seg.source.trim();
@@ -81,26 +87,38 @@ export async function analyzeProjectSegments(
     const words = countSourceWords(rawSrc);
     const norm = normalizeForRepetition(rawSrc);
 
-    let bucket: MatchBucketKey = 'no_match';
     if (seenNormalizedSources.has(norm)) {
-      bucket = 'repetition';
+      counts.repetition.segments += 1;
+      counts.repetition.words += words;
     } else {
       seenNormalizedSources.add(norm);
-      const matches = await searchTmFuzzy(rawSrc, 60, 1);
-      const topScore = matches[0]?.score ?? 0;
+      uniqueEntries.push({ rawSrc, words });
+    }
+  }
+
+  // Evaluate all unique segments in a single batch IPC / memory pass
+  if (uniqueEntries.length > 0) {
+    const topScores = await batchBestTmScores(
+      uniqueEntries.map((u) => u.rawSrc),
+      60
+    );
+
+    for (let i = 0; i < uniqueEntries.length; i++) {
+      const topScore = topScores[i] ?? 0;
+      const words = uniqueEntries[i].words;
+      let bucket: MatchBucketKey = 'no_match';
+
       if (topScore >= 100) {
         bucket = 'exact';
       } else if (topScore >= 75) {
         bucket = 'high_fuzzy';
       } else if (topScore >= 60) {
         bucket = 'low_fuzzy';
-      } else {
-        bucket = 'no_match';
       }
-    }
 
-    counts[bucket].segments += 1;
-    counts[bucket].words += words;
+      counts[bucket].segments += 1;
+      counts[bucket].words += words;
+    }
   }
 
   const totalSegments = Object.values(counts).reduce(
@@ -127,42 +145,14 @@ export async function analyzeProjectSegments(
   };
 }
 
-function triggerDownload(filename: string, content: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function slugify(name: string): string {
-  return (
-    name
-      .trim()
-      .toLocaleLowerCase('tr-TR')
-      .replace(/ç/g, 'c')
-      .replace(/ğ/g, 'g')
-      .replace(/ı/g, 'i')
-      .replace(/ö/g, 'o')
-      .replace(/ş/g, 's')
-      .replace(/ü/g, 'u')
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'lingoguard-proje'
-  );
-}
-
-export function exportAnalysisAsMarkdown(
+export async function exportAnalysisAsMarkdown(
   projectName: string,
   langPairLabel: string,
   result: ProjectAnalysisResult,
   rates: MatchRatesMap,
   unitPrice: number,
   currency: CurrencyCode
-): void {
+): Promise<SaveFileResult> {
   const sym = CURRENCY_SYMBOLS[currency];
   let totalWeighted = 0;
   let totalCost = 0;
@@ -194,25 +184,25 @@ export function exportAnalysisAsMarkdown(
   lines.push(
     `| **Genel Toplam** | **${result.totalSegments}** | **${
       result.totalWords
-    }** | **%100.0** | — | **${totalWeighted.toFixed(1)}** | **${sym}${totalCost.toFixed(
-      2
-    )}** |`
+    }** | **%100.0** | — | **${totalWeighted.toFixed(
+      1
+    )}** | **${sym}${totalCost.toFixed(2)}** |`
   );
 
-  triggerDownload(
-    `${slugify(projectName)}-analiz.md`,
+  return saveExportedFile(
+    `${slugifyFileName(projectName)}-analiz.md`,
     lines.join('\n') + '\n',
     'text/markdown;charset=utf-8'
   );
 }
 
-export function exportAnalysisAsCsv(
+export async function exportAnalysisAsCsv(
   projectName: string,
   result: ProjectAnalysisResult,
   rates: MatchRatesMap,
   unitPrice: number,
   currency: CurrencyCode
-): void {
+): Promise<SaveFileResult> {
   const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
   const headers = [
     'Kategori',
@@ -261,8 +251,8 @@ export function exportAnalysisAsCsv(
   );
 
   const csv = '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
-  triggerDownload(
-    `${slugify(projectName)}-analiz.csv`,
+  return saveExportedFile(
+    `${slugifyFileName(projectName)}-analiz.csv`,
     csv,
     'text/csv;charset=utf-8'
   );

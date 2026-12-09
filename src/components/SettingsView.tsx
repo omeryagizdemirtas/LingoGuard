@@ -15,8 +15,8 @@ import {
   DEFAULT_QA_EDITOR_SETTINGS,
   type GeminiSettings,
   type QaEditorSettings,
+  type SettingsTab,
 } from '../types/qa';
-import type { SettingsTab } from './SettingsModal';
 
 interface SettingsViewProps {
   activeTab: SettingsTab;

@@ -56,6 +56,8 @@ function formatTimestamp(ts: number): string {
   }
 }
 
+const INITIAL_VISIBLE_ROWS = 150;
+
 export function TmManagerView({
   tmVersion,
   onDeleteTmEntry,
@@ -65,6 +67,7 @@ export function TmManagerView({
   const [entries, setEntries] = useState<TmEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [query, setQuery] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_ROWS);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const backendLabel = getTmBackendLabel();
 
@@ -82,6 +85,10 @@ export function TmManagerView({
     void loadEntries();
   }, [tmVersion]);
 
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_ROWS);
+  }, [query, tmVersion]);
+
   const filtered = useMemo(() => {
     const q = query.trim().replace(/İ/g, 'i').toLowerCase().replace(/\u0307/g, '');
     if (!q) return entries;
@@ -92,6 +99,11 @@ export function TmManagerView({
       return s.includes(q) || t.includes(q) || p.includes(q);
     });
   }, [entries, query]);
+
+  const visibleEntries = useMemo(
+    () => filtered.slice(0, visibleLimit),
+    [filtered, visibleLimit]
+  );
 
   return (
     <div className="space-y-4">
@@ -223,7 +235,7 @@ export function TmManagerView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80">
-              {filtered.map((entry, idx) => (
+              {visibleEntries.map((entry, idx) => (
                 <tr
                   key={entry.id}
                   className="align-top transition hover:bg-slate-800/30"
@@ -258,6 +270,27 @@ export function TmManagerView({
               ))}
             </tbody>
           </table>
+        )}
+
+        {!isLoading && filtered.length > visibleLimit && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0D1322]/90 px-4 py-3 text-xs text-slate-400">
+            <span>
+              Toplam <strong className="text-slate-200">{filtered.length}</strong>{' '}
+              kayıttan ilk{' '}
+              <strong className="text-slate-200">{visibleEntries.length}</strong>{' '}
+              tanesi gösteriliyor.
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setVisibleLimit((prev) => prev + INITIAL_VISIBLE_ROWS)
+              }
+              className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+            >
+              +{Math.min(INITIAL_VISIBLE_ROWS, filtered.length - visibleLimit)}{' '}
+              Kayıt Daha Göster
+            </button>
+          </div>
         )}
       </div>
     </div>

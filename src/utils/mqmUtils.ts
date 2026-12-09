@@ -7,6 +7,11 @@ import {
   type Segment,
 } from '../types/qa';
 import { countSourceWords } from './analysisUtils';
+import {
+  saveExportedFile,
+  slugifyFileName,
+  type SaveFileResult,
+} from './downloadUtils';
 
 export type MqmVerdict = 'pass' | 'revision' | 'fail';
 
@@ -91,22 +96,6 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-function slugify(name: string): string {
-  return (
-    name
-      .trim()
-      .toLocaleLowerCase('tr-TR')
-      .replace(/ç/g, 'c')
-      .replace(/ğ/g, 'g')
-      .replace(/ı/g, 'i')
-      .replace(/ö/g, 'o')
-      .replace(/ş/g, 's')
-      .replace(/ü/g, 'u')
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'lingoguard-proje'
-  );
 }
 
 export function buildMqmHtmlReport(
@@ -319,7 +308,7 @@ export function buildMqmHtmlReport(
   <div class="sheet">
     <div class="topbar">
       <div>
-        <div class="brand">LingoGuard v0.6.0 • MQM Kalite Kontrol Sertifikası</div>
+        <div class="brand">LingoGuard v1.0.0 • MQM Kalite Kontrol Sertifikası</div>
         <h1>${escapeHtml(project.name)}</h1>
         <div class="meta">Dil Çifti: <strong>${escapeHtml(srcLangLabel)} → ${escapeHtml(tgtLangLabel)}</strong> &nbsp;|&nbsp; Tarih: <strong>${escapeHtml(now)}</strong></div>
       </div>
@@ -396,7 +385,7 @@ export function buildMqmHtmlReport(
     </div>
 
     <div class="footer">
-      <span>LingoGuard CAT + QA Studio v0.6.0 ile oluşturuldu</span>
+      <span>LingoGuard CAT + QA Studio v1.0.0 ile oluşturuldu</span>
       <span>MQM Ağırlıkları: Kritik = 5, Uyarı = 2, Öneri = 0.5 (≥95 Geçti, 85–94.9 Revizyon, &lt;85 Kaldı)</span>
     </div>
   </div>
@@ -404,13 +393,13 @@ export function buildMqmHtmlReport(
 </html>`;
 }
 
-export function downloadMqmHtmlReport(
+export async function downloadMqmHtmlReport(
   project: Project,
   segments: Segment[],
   issues: QaIssue[],
   sourceLang: LanguageCode,
   targetLang: LanguageCode
-): void {
+): Promise<SaveFileResult> {
   const html = buildMqmHtmlReport(
     project,
     segments,
@@ -418,13 +407,9 @@ export function downloadMqmHtmlReport(
     sourceLang,
     targetLang
   );
-  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${slugify(project.name)}-qa-sertifikasi.html`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1200);
+  return saveExportedFile(
+    `${slugifyFileName(project.name)}-qa-sertifikasi.html`,
+    html,
+    'text/html;charset=utf-8'
+  );
 }

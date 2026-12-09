@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -34,7 +34,11 @@ import {
   replaceRangeInText,
 } from '../utils/tagUtils';
 import { FindReplaceBar, type FindScope } from './FindReplaceBar';
-import { HighlightedSourceText } from './HighlightedSourceText';
+import {
+  compileGlossaryHighlighter,
+  HighlightedSourceText,
+  type CompiledGlossaryHighlighter,
+} from './HighlightedSourceText';
 
 export type SegmentFilter =
   | 'all'
@@ -46,6 +50,12 @@ export type SegmentFilter =
 interface BatchProgress {
   current: number;
   total: number;
+}
+
+interface SegmentIssueCounts {
+  critical: number;
+  warning: number;
+  suggestion: number;
 }
 
 interface SideBySideEditorProps {
@@ -104,6 +114,340 @@ interface FlatMatch {
   end: number;
 }
 
+interface SegmentRowProps {
+  segment: Segment;
+  visibleIdx: number;
+  compiledGlossary: CompiledGlossaryHighlighter | null;
+  issueCounts?: SegmentIssueCounts;
+  isHighlighted: boolean;
+  isConfirmed: boolean;
+  isAiDraft: boolean;
+  isTranslatingThis: boolean;
+  isBatchRunning: boolean;
+  hasSearchMatch: boolean;
+  isSubtitleMode: boolean;
+  maxSubtitleCps: number;
+  maxSubtitleLineLength: number;
+  onSelectSegment: (segmentId: string) => void;
+  onSegmentTargetChange: (segmentId: string, newTarget: string) => void;
+  onToggleConfirmSegment: (segmentId: string) => void;
+  onPreTranslateSegment: (segmentId: string) => void;
+  onInsertTerm: (segmentId: string, targetTerm: string) => void;
+  onInsertTag: (segmentId: string, tag: string) => void;
+  onKeyDown: (
+    e: React.KeyboardEvent<HTMLTextAreaElement>,
+    segmentId: string,
+    visibleIdx: number
+  ) => void;
+  onRecordCursor: (segmentId: string, el: HTMLTextAreaElement) => void;
+  registerRowRef: (segmentId: string, el: HTMLDivElement | null) => void;
+  registerTextareaRef: (
+    segmentId: string,
+    el: HTMLTextAreaElement | null
+  ) => void;
+}
+
+const SegmentRow = memo(function SegmentRow({
+  segment,
+  visibleIdx,
+  compiledGlossary,
+  issueCounts,
+  isHighlighted,
+  isConfirmed,
+  isAiDraft,
+  isTranslatingThis,
+  isBatchRunning,
+  hasSearchMatch,
+  isSubtitleMode,
+  maxSubtitleCps,
+  maxSubtitleLineLength,
+  onSelectSegment,
+  onSegmentTargetChange,
+  onToggleConfirmSegment,
+  onPreTranslateSegment,
+  onInsertTerm,
+  onInsertTag,
+  onKeyDown,
+  onRecordCursor,
+  registerRowRef,
+  registerTextareaRef,
+}: SegmentRowProps) {
+  const hasCritical = (issueCounts?.critical ?? 0) > 0;
+  const hasWarning = (issueCounts?.warning ?? 0) > 0;
+  const hasSuggestion = (issueCounts?.suggestion ?? 0) > 0;
+  const isEmptyTarget =
+    segment.source.trim().length > 0 && segment.target.trim().length === 0;
+
+  const subMetrics =
+    isSubtitleMode && segment.meta?.durationSec !== undefined
+      ? computeSubtitleMetrics(
+          segment.target,
+          segment.meta.durationSec,
+          maxSubtitleCps,
+          maxSubtitleLineLength
+        )
+      : null;
+
+  const hasSubtitleAlert = Boolean(
+    subMetrics && (subMetrics.cpsExceeded || subMetrics.lineLengthExceeded)
+  );
+
+  return (
+    <div
+      id={segment.id}
+      ref={(el) => registerRowRef(segment.id, el)}
+      onClick={() => onSelectSegment(segment.id)}
+      className={`flex flex-col gap-2.5 px-4 py-3.5 transition ${
+        isHighlighted
+          ? 'segment-highlight-pulse bg-indigo-500/12 ring-2 ring-inset ring-indigo-500/80'
+          : hasSearchMatch
+            ? 'bg-amber-500/[0.06] ring-1 ring-inset ring-amber-500/40'
+            : isConfirmed
+              ? 'bg-emerald-500/[0.03] hover:bg-emerald-500/[0.06]'
+              : hasCritical || hasSubtitleAlert
+                ? 'bg-rose-500/[0.03] hover:bg-slate-800/35'
+                : 'hover:bg-slate-800/30'
+      }`}
+    >
+      {/* Subtitle Metadata Strip */}
+      {isSubtitleMode && segment.meta && subMetrics && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#0D1322]/90 px-3 py-1.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-3 font-mono">
+            <span className="inline-flex items-center gap-1.5 text-fuchsia-300">
+              <Clock className="h-3.5 w-3.5" />
+              {segment.meta.startTime} → {segment.meta.endTime}
+            </span>
+            <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-slate-300">
+              {subMetrics.durationSec} sn
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 font-mono">
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                subMetrics.cpsExceeded
+                  ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                  : 'border-slate-700/80 bg-slate-900 text-slate-300'
+              }`}
+            >
+              {subMetrics.cpsExceeded && (
+                <AlertTriangle className="h-3 w-3 text-rose-400" />
+              )}
+              {subMetrics.cps} CPS
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                subMetrics.lineLengthExceeded
+                  ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
+                  : 'border-slate-700/80 bg-slate-900 text-slate-300'
+              }`}
+            >
+              {subMetrics.lineLengthExceeded && (
+                <AlertTriangle className="h-3 w-3 text-amber-400" />
+              )}
+              {subMetrics.lineLengths.length > 0
+                ? `Satır: ${subMetrics.lineLengths.join(' / ')} krk`
+                : '0 krk'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Main 4-Column Row */}
+      <div className="grid gap-3 md:grid-cols-[54px_1fr_1fr_98px]">
+        {/* Index + Issue + AI Draft Badge */}
+        <div className="flex flex-row items-center justify-between gap-1.5 md:flex-col md:items-start md:justify-start">
+          <span
+            className={`inline-flex h-6 min-w-[34px] items-center justify-center rounded-md border px-1.5 font-mono text-xs font-semibold ${
+              isHighlighted
+                ? 'border-indigo-400 bg-indigo-500 text-white'
+                : isConfirmed
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-slate-700/80 bg-slate-900 text-slate-300'
+            }`}
+          >
+            #{segment.index}
+          </span>
+
+          <div className="flex flex-wrap items-center gap-1">
+            {isAiDraft && !isConfirmed && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded border border-violet-500/40 bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200"
+                title="AI Ön Çeviri taslağı — insan incelemesi bekliyor"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                AI
+              </span>
+            )}
+            {hasCritical && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-300"
+                title={`${issueCounts?.critical} kritik hata`}
+              >
+                <AlertCircle className="h-2.5 w-2.5" />
+                {issueCounts?.critical}
+              </span>
+            )}
+            {hasWarning && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
+                title={`${issueCounts?.warning} uyarı`}
+              >
+                <AlertTriangle className="h-2.5 w-2.5" />
+                {issueCounts?.warning}
+              </span>
+            )}
+            {hasSuggestion && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300"
+                title={`${issueCounts?.suggestion} öneri`}
+              >
+                <Info className="h-2.5 w-2.5" />
+                {issueCounts?.suggestion}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Source Segment */}
+        <div className="rounded-lg border border-slate-800/80 bg-[#0B0F19]/75 px-3 py-2 text-sm leading-relaxed text-slate-200">
+          {segment.meta?.keyPath && (
+            <div className="mb-1.5 inline-flex items-center gap-1 rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+              <KeyRound className="h-2.5 w-2.5" />
+              {segment.meta.keyPath}
+            </div>
+          )}
+          {segment.meta?.unitId && (
+            <div className="mb-1.5 inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+              <FileCode2 className="h-2.5 w-2.5" />
+              {segment.meta.unitId}
+            </div>
+          )}
+          <div>
+            {segment.source ? (
+              <HighlightedSourceText
+                text={segment.source}
+                compiledGlossary={compiledGlossary}
+                segmentId={segment.id}
+                onInsertTerm={onInsertTerm}
+                onInsertTag={onInsertTag}
+              />
+            ) : (
+              <span className="italic text-slate-500">
+                (Boş kaynak segment)
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Target Segment */}
+        <div>
+          <textarea
+            ref={(el) => registerTextareaRef(segment.id, el)}
+            aria-label={`Hedef segment ${segment.index}`}
+            value={segment.target}
+            onChange={(e) => {
+              onSegmentTargetChange(segment.id, e.target.value);
+              onRecordCursor(segment.id, e.target);
+            }}
+            onFocus={(e) => {
+              onSelectSegment(segment.id);
+              onRecordCursor(segment.id, e.currentTarget);
+            }}
+            onSelect={(e) => onRecordCursor(segment.id, e.currentTarget)}
+            onKeyUp={(e) => onRecordCursor(segment.id, e.currentTarget)}
+            onClick={(e) => onRecordCursor(segment.id, e.currentTarget)}
+            onBlur={(e) => onRecordCursor(segment.id, e.currentTarget)}
+            onKeyDown={(e) => onKeyDown(e, segment.id, visibleIdx)}
+            rows={Math.max(
+              2,
+              segment.target.split('\n').length,
+              Math.ceil((segment.target.length || 40) / 50)
+            )}
+            placeholder={
+              isSubtitleMode
+                ? 'Altyazı çevirisini buraya yazın (satır kırmak için Enter)...'
+                : 'Çeviri eksik — yazın veya Alt+T ile AI Çevir kullanın...'
+            }
+            className={`w-full resize-y rounded-lg border px-3 py-2 text-sm leading-relaxed transition focus:outline-none focus:ring-2 ${
+              isEmptyTarget
+                ? 'border-rose-500/50 bg-rose-950/20 text-slate-100 placeholder-rose-300/60 focus:border-rose-400 focus:ring-rose-500/20'
+                : hasSubtitleAlert
+                  ? 'border-amber-500/50 bg-[#0B0F19] text-slate-100 focus:border-amber-400 focus:ring-amber-500/20'
+                  : isConfirmed
+                    ? 'border-emerald-500/35 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-emerald-400 focus:ring-emerald-500/20'
+                    : isAiDraft
+                      ? 'border-violet-500/45 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-violet-400 focus:ring-violet-500/20'
+                      : 'border-slate-700/70 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:ring-indigo-500/20'
+            }`}
+          />
+        </div>
+
+        {/* Status Toggle + Per-Segment AI Pre-Translate Button */}
+        <div className="flex flex-row items-center justify-end gap-1.5 md:flex-col md:items-stretch md:justify-start">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleConfirmSegment(segment.id);
+            }}
+            aria-pressed={isConfirmed}
+            title={
+              isConfirmed
+                ? 'Onaylandı — Taslak durumuna almak için tıklayın'
+                : 'Taslak — Onaylamak için tıklayın (veya Ctrl+Enter)'
+            }
+            className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
+              isConfirmed
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-200'
+            }`}
+          >
+            {isConfirmed ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Onaylandı</span>
+              </>
+            ) : (
+              <>
+                <Circle className="h-3.5 w-3.5 text-slate-500" />
+                <span>Taslak</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={
+              isTranslatingThis || isBatchRunning || !segment.source.trim()
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              onPreTranslateSegment(segment.id);
+            }}
+            aria-label={`Segment ${segment.index} için AI Çevir`}
+            title="Bağlamlı AI Ön Çevir (Alt+T)"
+            className="inline-flex items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2 py-1.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {isTranslatingThis ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin text-violet-300" />
+                <span>Çevir...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-3 w-3 text-violet-300" />
+                <span>AI Çevir</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export function SideBySideEditor({
   segmentationMode,
   importedFile,
@@ -152,13 +496,18 @@ export function SideBySideEditor({
 
   const isStructuredFile = Boolean(importedFile);
   const isSubtitleMode = importedFile?.format === 'srt';
+  const maxSubtitleCps = qaEditorSettings?.maxSubtitleCps ?? 20;
+  const maxSubtitleLineLength = qaEditorSettings?.maxSubtitleLineLength ?? 42;
+
+  // Precompile glossary regex & lookup maps ONCE per glossary change instead of N times per render
+  const compiledGlossary = useMemo(
+    () => compileGlossaryHighlighter(glossaryTerms),
+    [glossaryTerms]
+  );
 
   // Group open QA issues by segment
   const issuesBySegment = useMemo(() => {
-    const map = new Map<
-      string,
-      { critical: number; warning: number; suggestion: number }
-    >();
+    const map = new Map<string, SegmentIssueCounts>();
     for (const issue of issues) {
       if (issue.applied) continue;
       const entry = map.get(issue.segmentId) ?? {
@@ -215,6 +564,19 @@ export function SideBySideEditor({
     issuesBySegment,
     aiTranslatedSegmentIds,
   ]);
+
+  // Keep refs to latest arrays so memoized row callbacks never change identity on keystrokes
+  const segmentsByIdRef = useRef<Map<string, Segment>>(new Map());
+  useEffect(() => {
+    const map = new Map<string, Segment>();
+    for (const s of segments) {
+      map.set(s.id, s);
+    }
+    segmentsByIdRef.current = map;
+  }, [segments]);
+
+  const visibleSegmentsRef = useRef<Segment[]>(visibleSegments);
+  visibleSegmentsRef.current = visibleSegments;
 
   // Only auto-reset filter & scroll when a new external highlight is triggered (e.g., QA report click)
   useEffect(() => {
@@ -376,7 +738,6 @@ export function SideBySideEditor({
 
   const handleReplaceCurrent = () => {
     if (!findQuery || targetMatches.length === 0) return;
-    // Prefer the currently focused match if it's a target match, otherwise first target match
     const currentFlat = flatMatches[safeMatchIdx];
     const targetMatch =
       currentFlat && currentFlat.field === 'target'
@@ -420,20 +781,43 @@ export function SideBySideEditor({
 
     if (totalReplaced > 0) {
       onBulkUpdateTargets(updates);
-      onNotify(
-        `${totalReplaced} eşleşme değiştirildi (etiketler korundu).`
-      );
+      onNotify(`${totalReplaced} eşleşme değiştirildi (etiketler korundu).`);
     }
   };
 
-  const recordCursor = (segmentId: string, el: HTMLTextAreaElement) => {
-    cursorPositionsRef.current[segmentId] = {
-      start: el.selectionStart ?? el.value.length,
-      end: el.selectionEnd ?? el.value.length,
-    };
-  };
+  const registerRowRef = useCallback(
+    (segmentId: string, el: HTMLDivElement | null) => {
+      if (el) {
+        segmentRefs.current[segmentId] = el;
+      } else {
+        delete segmentRefs.current[segmentId];
+      }
+    },
+    []
+  );
 
-  const getInsertionRange = (segment: Segment) => {
+  const registerTextareaRef = useCallback(
+    (segmentId: string, el: HTMLTextAreaElement | null) => {
+      if (el) {
+        textareaRefs.current[segmentId] = el;
+      } else {
+        delete textareaRefs.current[segmentId];
+      }
+    },
+    []
+  );
+
+  const recordCursor = useCallback(
+    (segmentId: string, el: HTMLTextAreaElement) => {
+      cursorPositionsRef.current[segmentId] = {
+        start: el.selectionStart ?? el.value.length,
+        end: el.selectionEnd ?? el.value.length,
+      };
+    },
+    []
+  );
+
+  const getInsertionRange = useCallback((segment: Segment) => {
     const textarea = textareaRefs.current[segment.id];
     const currentVal = segment.target;
 
@@ -456,110 +840,129 @@ export function SideBySideEditor({
       };
     }
     return { start: currentVal.length, end: currentVal.length };
-  };
+  }, []);
 
-  const commitInsertion = (
-    segment: Segment,
-    nextValue: string,
-    nextCaret: number
-  ) => {
-    onSegmentTargetChange(segment.id, nextValue);
-    cursorPositionsRef.current[segment.id] = {
-      start: nextCaret,
-      end: nextCaret,
-    };
-    requestAnimationFrame(() => {
-      const el = textareaRefs.current[segment.id];
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
+  const commitInsertion = useCallback(
+    (segmentId: string, nextValue: string, nextCaret: number) => {
+      onSegmentTargetChange(segmentId, nextValue);
+      cursorPositionsRef.current[segmentId] = {
+        start: nextCaret,
+        end: nextCaret,
+      };
+      requestAnimationFrame(() => {
+        const el = textareaRefs.current[segmentId];
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [onSegmentTargetChange]
+  );
+
+  const handleInsertGlossaryTerm = useCallback(
+    (segmentId: string, targetTerm: string) => {
+      const segment = segmentsByIdRef.current.get(segmentId);
+      if (!segment) return;
+      const currentVal = segment.target;
+      let { start, end } = getInsertionRange(segment);
+
+      if (
+        !isStructuredFile &&
+        segmentationMode === 'auto' &&
+        start === end &&
+        start === currentVal.length &&
+        /[.!?]$/.test(currentVal)
+      ) {
+        start = currentVal.length - 1;
+        end = currentVal.length - 1;
       }
-    });
-  };
 
-  const handleInsertGlossaryTerm = (segment: Segment, targetTerm: string) => {
-    const currentVal = segment.target;
-    let { start, end } = getInsertionRange(segment);
+      const before = currentVal.slice(0, start);
+      const after = currentVal.slice(end);
+      const needsLeadingSpace =
+        before.length > 0 && !/[\s([{'"“‘>-]$/.test(before);
+      const needsTrailingSpace =
+        after.length > 0 && !/^[\s.,!?;:)\]}'"”’<-]/.test(after);
 
-    if (
-      !isStructuredFile &&
-      segmentationMode === 'auto' &&
-      start === end &&
-      start === currentVal.length &&
-      /[.!?]$/.test(currentVal)
-    ) {
-      start = currentVal.length - 1;
-      end = currentVal.length - 1;
-    }
+      const insertion = `${needsLeadingSpace ? ' ' : ''}${targetTerm}${
+        needsTrailingSpace ? ' ' : ''
+      }`;
+      commitInsertion(
+        segmentId,
+        before + insertion + after,
+        before.length + insertion.length
+      );
+    },
+    [isStructuredFile, segmentationMode, getInsertionRange, commitInsertion]
+  );
 
-    const before = currentVal.slice(0, start);
-    const after = currentVal.slice(end);
-    const needsLeadingSpace =
-      before.length > 0 && !/[\s([{'"“‘>-]$/.test(before);
-    const needsTrailingSpace =
-      after.length > 0 && !/^[\s.,!?;:)\]}'"”’<-]/.test(after);
+  const handleInsertTag = useCallback(
+    (segmentId: string, tag: string) => {
+      const segment = segmentsByIdRef.current.get(segmentId);
+      if (!segment) return;
+      const currentVal = segment.target;
+      const { start, end } = getInsertionRange(segment);
+      const before = currentVal.slice(0, start);
+      const after = currentVal.slice(end);
+      const nextValue = before + tag + after;
+      commitInsertion(segmentId, nextValue, before.length + tag.length);
+    },
+    [getInsertionRange, commitInsertion]
+  );
 
-    const insertion = `${needsLeadingSpace ? ' ' : ''}${targetTerm}${
-      needsTrailingSpace ? ' ' : ''
-    }`;
-    commitInsertion(
-      segment,
-      before + insertion + after,
-      before.length + insertion.length
-    );
-  };
-
-  const handleInsertTag = (segment: Segment, tag: string) => {
-    const currentVal = segment.target;
-    const { start, end } = getInsertionRange(segment);
-    const before = currentVal.slice(0, start);
-    const after = currentVal.slice(end);
-    const nextValue = before + tag + after;
-    commitInsertion(segment, nextValue, before.length + tag.length);
-  };
-
-  const handleSegmentKeyDown = (
-    e: React.KeyboardEvent<HTMLTextAreaElement>,
-    segment: Segment,
-    visibleIdx: number
-  ) => {
-    // Alt+T -> Context-Aware AI Translate this segment
-    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 't') {
-      e.preventDefault();
-      e.stopPropagation();
-      onPreTranslateSegment(segment.id);
-      return;
-    }
-
-    // Ctrl+Enter -> Confirm segment & advance focus to next visible segment
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      e.stopPropagation();
-      onConfirmSegment(segment.id);
-
-      const nextSegment = visibleSegments[visibleIdx + 1];
-      if (nextSegment) {
-        onSelectSegment(nextSegment.id);
-        requestAnimationFrame(() => {
-          const nextTextarea = textareaRefs.current[nextSegment.id];
-          if (nextTextarea) {
-            nextTextarea.focus();
-            const len = nextTextarea.value.length;
-            nextTextarea.setSelectionRange(len, len);
-          }
-          const nextRow = segmentRefs.current[nextSegment.id];
-          if (nextRow) {
-            nextRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        });
+  const handleSegmentKeyDown = useCallback(
+    (
+      e: React.KeyboardEvent<HTMLTextAreaElement>,
+      segmentId: string,
+      visibleIdx: number
+    ) => {
+      // Alt+T -> Context-Aware AI Translate this segment
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.key.toLowerCase() === 't'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        onPreTranslateSegment(segmentId);
+        return;
       }
-    }
-  };
+
+      // Ctrl+Enter -> Confirm segment & advance focus to next visible segment
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        onConfirmSegment(segmentId);
+
+        const nextSegment = visibleSegmentsRef.current[visibleIdx + 1];
+        if (nextSegment) {
+          onSelectSegment(nextSegment.id);
+          requestAnimationFrame(() => {
+            const nextTextarea = textareaRefs.current[nextSegment.id];
+            if (nextTextarea) {
+              nextTextarea.focus();
+              const len = nextTextarea.value.length;
+              nextTextarea.setSelectionRange(len, len);
+            }
+            const nextRow = segmentRefs.current[nextSegment.id];
+            if (nextRow) {
+              nextRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          });
+        }
+      }
+    },
+    [onPreTranslateSegment, onConfirmSegment, onSelectSegment]
+  );
 
   const matchSegmentIds = useMemo(
     () => new Set(flatMatches.map((m) => m.segmentId)),
     [flatMatches]
   );
+
+  const isBatchRunning = Boolean(batchProgress);
 
   return (
     <section className="overflow-hidden rounded-xl border border-slate-800/90 bg-[#111827]/85">
@@ -600,7 +1003,7 @@ export function SideBySideEditor({
             <>
               <button
                 type="button"
-                disabled={Boolean(batchProgress) || filterCounts.empty === 0}
+                disabled={isBatchRunning || filterCounts.empty === 0}
                 onClick={onPreTranslateEmptySegments}
                 title="Boş hedef segmentleri bağlam, terimce ve TM ile toplu ön çevir"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-violet-200 transition hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-40"
@@ -851,307 +1254,38 @@ export function SideBySideEditor({
             <div className="text-center">İşlem</div>
           </div>
 
-          {visibleSegments.map((segment, visibleIdx) => {
-            const counts = issuesBySegment.get(segment.id);
-            const isHighlighted = highlightedSegmentId === segment.id;
-            const isConfirmed = Boolean(confirmedSegmentIds[segment.id]);
-            const isAiDraft = Boolean(aiTranslatedSegmentIds[segment.id]);
-            const isTranslatingThis = translatingSegmentId === segment.id;
-            const hasSearchMatch =
-              findOpen && findQuery.length > 0 && matchSegmentIds.has(segment.id);
-            const hasCritical = (counts?.critical ?? 0) > 0;
-            const hasWarning = (counts?.warning ?? 0) > 0;
-            const hasSuggestion = (counts?.suggestion ?? 0) > 0;
-            const isEmptyTarget =
-              segment.source.trim().length > 0 &&
-              segment.target.trim().length === 0;
-
-            const subMetrics =
-              isSubtitleMode && segment.meta?.durationSec !== undefined
-                ? computeSubtitleMetrics(
-                    segment.target,
-                    segment.meta.durationSec,
-                    qaEditorSettings?.maxSubtitleCps ?? 20,
-                    qaEditorSettings?.maxSubtitleLineLength ?? 42
-                  )
-                : null;
-
-            const hasSubtitleAlert = Boolean(
-              subMetrics &&
-                (subMetrics.cpsExceeded || subMetrics.lineLengthExceeded)
-            );
-
-            return (
-              <div
-                key={segment.id}
-                id={segment.id}
-                ref={(el) => {
-                  segmentRefs.current[segment.id] = el;
-                }}
-                onClick={() => onSelectSegment(segment.id)}
-                className={`flex flex-col gap-2.5 px-4 py-3.5 transition ${
-                  isHighlighted
-                    ? 'segment-highlight-pulse bg-indigo-500/12 ring-2 ring-inset ring-indigo-500/80'
-                    : hasSearchMatch
-                      ? 'bg-amber-500/[0.06] ring-1 ring-inset ring-amber-500/40'
-                      : isConfirmed
-                        ? 'bg-emerald-500/[0.03] hover:bg-emerald-500/[0.06]'
-                        : hasCritical || hasSubtitleAlert
-                          ? 'bg-rose-500/[0.03] hover:bg-slate-800/35'
-                          : 'hover:bg-slate-800/30'
-                }`}
-              >
-                {/* Subtitle Metadata Strip */}
-                {isSubtitleMode && segment.meta && subMetrics && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#0D1322]/90 px-3 py-1.5 text-[11px]">
-                    <div className="flex flex-wrap items-center gap-3 font-mono">
-                      <span className="inline-flex items-center gap-1.5 text-fuchsia-300">
-                        <Clock className="h-3.5 w-3.5" />
-                        {segment.meta.startTime} → {segment.meta.endTime}
-                      </span>
-                      <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-slate-300">
-                        {subMetrics.durationSec} sn
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 font-mono">
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
-                          subMetrics.cpsExceeded
-                            ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
-                            : 'border-slate-700/80 bg-slate-900 text-slate-300'
-                        }`}
-                      >
-                        {subMetrics.cpsExceeded && (
-                          <AlertTriangle className="h-3 w-3 text-rose-400" />
-                        )}
-                        {subMetrics.cps} CPS
-                      </span>
-
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
-                          subMetrics.lineLengthExceeded
-                            ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
-                            : 'border-slate-700/80 bg-slate-900 text-slate-300'
-                        }`}
-                      >
-                        {subMetrics.lineLengthExceeded && (
-                          <AlertTriangle className="h-3 w-3 text-amber-400" />
-                        )}
-                        {subMetrics.lineLengths.length > 0
-                          ? `Satır: ${subMetrics.lineLengths.join(' / ')} krk`
-                          : '0 krk'}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {/* Main 4-Column Row */}
-                <div className="grid gap-3 md:grid-cols-[54px_1fr_1fr_98px]">
-                  {/* Index + Issue + AI Draft Badge */}
-                  <div className="flex flex-row items-center justify-between gap-1.5 md:flex-col md:items-start md:justify-start">
-                    <span
-                      className={`inline-flex h-6 min-w-[34px] items-center justify-center rounded-md border px-1.5 font-mono text-xs font-semibold ${
-                        isHighlighted
-                          ? 'border-indigo-400 bg-indigo-500 text-white'
-                          : isConfirmed
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                            : 'border-slate-700/80 bg-slate-900 text-slate-300'
-                      }`}
-                    >
-                      #{segment.index}
-                    </span>
-
-                    <div className="flex flex-wrap items-center gap-1">
-                      {isAiDraft && !isConfirmed && (
-                        <span
-                          className="inline-flex items-center gap-0.5 rounded border border-violet-500/40 bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200"
-                          title="AI Ön Çeviri taslağı — insan incelemesi bekliyor"
-                        >
-                          <Sparkles className="h-2.5 w-2.5" />
-                          AI
-                        </span>
-                      )}
-                      {hasCritical && (
-                        <span
-                          className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-300"
-                          title={`${counts?.critical} kritik hata`}
-                        >
-                          <AlertCircle className="h-2.5 w-2.5" />
-                          {counts?.critical}
-                        </span>
-                      )}
-                      {hasWarning && (
-                        <span
-                          className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
-                          title={`${counts?.warning} uyarı`}
-                        >
-                          <AlertTriangle className="h-2.5 w-2.5" />
-                          {counts?.warning}
-                        </span>
-                      )}
-                      {hasSuggestion && (
-                        <span
-                          className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300"
-                          title={`${counts?.suggestion} öneri`}
-                        >
-                          <Info className="h-2.5 w-2.5" />
-                          {counts?.suggestion}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Source Segment */}
-                  <div className="rounded-lg border border-slate-800/80 bg-[#0B0F19]/75 px-3 py-2 text-sm leading-relaxed text-slate-200">
-                    {segment.meta?.keyPath && (
-                      <div className="mb-1.5 inline-flex items-center gap-1 rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                        <KeyRound className="h-2.5 w-2.5" />
-                        {segment.meta.keyPath}
-                      </div>
-                    )}
-                    {segment.meta?.unitId && (
-                      <div className="mb-1.5 inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                        <FileCode2 className="h-2.5 w-2.5" />
-                        {segment.meta.unitId}
-                      </div>
-                    )}
-                    <div>
-                      {segment.source ? (
-                        <HighlightedSourceText
-                          text={segment.source}
-                          glossaryTerms={glossaryTerms}
-                          onInsertTerm={(term) =>
-                            handleInsertGlossaryTerm(segment, term)
-                          }
-                          onInsertTag={(tag) => handleInsertTag(segment, tag)}
-                        />
-                      ) : (
-                        <span className="italic text-slate-500">
-                          (Boş kaynak segment)
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Target Segment */}
-                  <div>
-                    <textarea
-                      ref={(el) => {
-                        textareaRefs.current[segment.id] = el;
-                      }}
-                      aria-label={`Hedef segment ${segment.index}`}
-                      value={segment.target}
-                      onChange={(e) => {
-                        onSegmentTargetChange(segment.id, e.target.value);
-                        recordCursor(segment.id, e.target);
-                      }}
-                      onFocus={(e) => {
-                        onSelectSegment(segment.id);
-                        recordCursor(segment.id, e.currentTarget);
-                      }}
-                      onSelect={(e) =>
-                        recordCursor(segment.id, e.currentTarget)
-                      }
-                      onKeyUp={(e) =>
-                        recordCursor(segment.id, e.currentTarget)
-                      }
-                      onClick={(e) =>
-                        recordCursor(segment.id, e.currentTarget)
-                      }
-                      onBlur={(e) => recordCursor(segment.id, e.currentTarget)}
-                      onKeyDown={(e) =>
-                        handleSegmentKeyDown(e, segment, visibleIdx)
-                      }
-                      rows={Math.max(
-                        2,
-                        segment.target.split('\n').length,
-                        Math.ceil((segment.target.length || 40) / 50)
-                      )}
-                      placeholder={
-                        isSubtitleMode
-                          ? 'Altyazı çevirisini buraya yazın (satır kırmak için Enter)...'
-                          : 'Çeviri eksik — yazın veya Alt+T ile AI Çevir kullanın...'
-                      }
-                      className={`w-full resize-y rounded-lg border px-3 py-2 text-sm leading-relaxed transition focus:outline-none focus:ring-2 ${
-                        isEmptyTarget
-                          ? 'border-rose-500/50 bg-rose-950/20 text-slate-100 placeholder-rose-300/60 focus:border-rose-400 focus:ring-rose-500/20'
-                          : hasSubtitleAlert
-                            ? 'border-amber-500/50 bg-[#0B0F19] text-slate-100 focus:border-amber-400 focus:ring-amber-500/20'
-                            : isConfirmed
-                              ? 'border-emerald-500/35 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-emerald-400 focus:ring-emerald-500/20'
-                              : isAiDraft
-                                ? 'border-violet-500/45 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-violet-400 focus:ring-violet-500/20'
-                                : 'border-slate-700/70 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:ring-indigo-500/20'
-                      }`}
-                    />
-                  </div>
-
-                  {/* Status Toggle + Per-Segment AI Pre-Translate Button */}
-                  <div className="flex flex-row items-center justify-end gap-1.5 md:flex-col md:items-stretch md:justify-start">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleConfirmSegment(segment.id);
-                      }}
-                      aria-pressed={isConfirmed}
-                      title={
-                        isConfirmed
-                          ? 'Onaylandı — Taslak durumuna almak için tıklayın'
-                          : 'Taslak — Onaylamak için tıklayın (veya Ctrl+Enter)'
-                      }
-                      className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
-                        isConfirmed
-                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                          : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-200'
-                      }`}
-                    >
-                      {isConfirmed ? (
-                        <>
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                          <span>Onaylandı</span>
-                        </>
-                      ) : (
-                        <>
-                          <Circle className="h-3.5 w-3.5 text-slate-500" />
-                          <span>Taslak</span>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={
-                        isTranslatingThis ||
-                        Boolean(batchProgress) ||
-                        !segment.source.trim()
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onPreTranslateSegment(segment.id);
-                      }}
-                      aria-label={`Segment ${segment.index} için AI Çevir`}
-                      title="Bağlamlı AI Ön Çevir (Alt+T)"
-                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2 py-1.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {isTranslatingThis ? (
-                        <>
-                          <Loader2 className="h-3 w-3 animate-spin text-violet-300" />
-                          <span>Çevir...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="h-3 w-3 text-violet-300" />
-                          <span>AI Çevir</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+          {visibleSegments.map((segment, visibleIdx) => (
+            <SegmentRow
+              key={segment.id}
+              segment={segment}
+              visibleIdx={visibleIdx}
+              compiledGlossary={compiledGlossary}
+              issueCounts={issuesBySegment.get(segment.id)}
+              isHighlighted={highlightedSegmentId === segment.id}
+              isConfirmed={Boolean(confirmedSegmentIds[segment.id])}
+              isAiDraft={Boolean(aiTranslatedSegmentIds[segment.id])}
+              isTranslatingThis={translatingSegmentId === segment.id}
+              isBatchRunning={isBatchRunning}
+              hasSearchMatch={
+                findOpen &&
+                findQuery.length > 0 &&
+                matchSegmentIds.has(segment.id)
+              }
+              isSubtitleMode={isSubtitleMode}
+              maxSubtitleCps={maxSubtitleCps}
+              maxSubtitleLineLength={maxSubtitleLineLength}
+              onSelectSegment={onSelectSegment}
+              onSegmentTargetChange={onSegmentTargetChange}
+              onToggleConfirmSegment={onToggleConfirmSegment}
+              onPreTranslateSegment={onPreTranslateSegment}
+              onInsertTerm={handleInsertGlossaryTerm}
+              onInsertTag={handleInsertTag}
+              onKeyDown={handleSegmentKeyDown}
+              onRecordCursor={recordCursor}
+              registerRowRef={registerRowRef}
+              registerTextareaRef={registerTextareaRef}
+            />
+          ))}
         </div>
       )}
     </section>

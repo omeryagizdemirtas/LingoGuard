@@ -1,9 +1,9 @@
 [package]
 name = "lingoguard"
-version = "0.6.0"
-description = "LingoGuard — Çeviri Kalite Kontrol (Translation QA) Masaüstü Uygulaması"
+version = "1.0.0"
+description = "LingoGuard — Çeviri Kalite Kontrol (CAT + Translation QA) Masaüstü Uygulaması"
 authors = ["LingoGuard"]
-license = ""
+license = "MIT"
 repository = ""
 edition = "2024"
 rust-version = "1.92"
@@ -24,3 +24,5 @@ log = "0.4"
 tauri = { version = "2.13.0", features = [] }
 tauri-plugin-log = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.23"
+rfd = "0.15"

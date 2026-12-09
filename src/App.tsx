@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Database, ShieldAlert, Upload } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Database,
+  Info,
+  ShieldAlert,
+  Upload,
+} from 'lucide-react';
 import { AnalysisView } from './components/AnalysisView';
 import { GlossaryPanel } from './components/GlossaryPanel';
 import { Header } from './components/Header';
@@ -7,7 +14,6 @@ import { ImportExportView } from './components/ImportExportView';
 import { ProgressBar } from './components/ProgressBar';
 import { ProjectTabs } from './components/ProjectTabs';
 import { QaReportPanel } from './components/QaReportPanel';
-import type { SettingsTab } from './components/SettingsModal';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { SideBySideEditor } from './components/SideBySideEditor';
@@ -42,6 +48,7 @@ import {
   type QaIssue,
   type Segment,
   type SegmentationMode,
+  type SettingsTab,
   type TmEntry,
   type TmMatch,
 } from './types/qa';
@@ -229,7 +236,10 @@ export default function App() {
     string | null
   >(null);
   const [highlightToken, setHighlightToken] = useState(0);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<{
+    message: string;
+    variant: 'success' | 'error' | 'info';
+  } | null>(null);
 
   // Drag & Drop + File Picker state
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -260,41 +270,69 @@ export default function App() {
     [activeQa.issues]
   );
 
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, variant: 'success' | 'error' | 'info' = 'success') => {
+      setToastState({ message: msg, variant });
+    },
+    []
+  );
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const timer = setTimeout(() => setToastMessage(null), 2800);
+    if (!toastState) return;
+    const duration = toastState.variant === 'error' ? 4500 : 2800;
+    const timer = setTimeout(() => setToastState(null), duration);
     return () => clearTimeout(timer);
-  }, [toastMessage]);
+  }, [toastState]);
 
-  // Auto-save projects & active project selection to localStorage
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(projects));
-      localStorage.setItem(STORAGE_KEYS.activeProjectId, activeProjectId);
-    } catch {
+  // Debounced auto-save projects & active project selection to localStorage (with beforeunload flush)
+  const latestProjectsRef = useRef({ projects, activeProjectId });
+  latestProjectsRef.current = { projects, activeProjectId };
+
+  const persistProjectsToStorage = useCallback(
+    (projs: Project[], activeId: string) => {
       try {
-        const trimmed = projects.map((p) =>
-          p.importedFile?.format === 'docx'
-            ? {
-                ...p,
-                importedFile: {
-                  ...p.importedFile,
-                  originalPayload: undefined,
-                },
-              }
-            : p
-        );
-        localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(trimmed));
-        localStorage.setItem(STORAGE_KEYS.activeProjectId, activeProjectId);
+        localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(projs));
+        localStorage.setItem(STORAGE_KEYS.activeProjectId, activeId);
       } catch {
-        // ignore storage quota errors
+        try {
+          const trimmed = projs.map((p) =>
+            p.importedFile?.format === 'docx'
+              ? {
+                  ...p,
+                  importedFile: {
+                    ...p.importedFile,
+                    originalPayload: undefined,
+                  },
+                }
+              : p
+          );
+          localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(trimmed));
+          localStorage.setItem(STORAGE_KEYS.activeProjectId, activeId);
+        } catch {
+          // ignore storage quota errors
+        }
       }
-    }
-  }, [projects, activeProjectId]);
+    },
+    []
+  );
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      persistProjectsToStorage(projects, activeProjectId);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [projects, activeProjectId, persistProjectsToStorage]);
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      persistProjectsToStorage(
+        latestProjectsRef.current.projects,
+        latestProjectsRef.current.activeProjectId
+      );
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [persistProjectsToStorage]);
 
   const updateActiveProject = useCallback(
     (updater: (proj: Project) => Project) => {
@@ -373,9 +411,10 @@ export default function App() {
     };
   }, [tmVersion]);
 
-  // Fuzzy TM search whenever active segment source or TM contents change
+  // Debounced Fuzzy TM search whenever active segment source or TM contents change
   useEffect(() => {
-    if (!activeSegment || !activeSegment.source.trim()) {
+    const querySource = activeSegment?.source.trim() ?? '';
+    if (!activeSegment || !querySource) {
       setFuzzyMatches([]);
       setIsSearchingFuzzy(false);
       return;
@@ -384,22 +423,25 @@ export default function App() {
     let cancelled = false;
     setIsSearchingFuzzy(true);
 
-    void searchTmFuzzy(activeSegment.source, 60, 10)
-      .then((matches) => {
-        if (!cancelled) {
-          setFuzzyMatches(matches);
-          setIsSearchingFuzzy(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setFuzzyMatches([]);
-          setIsSearchingFuzzy(false);
-        }
-      });
+    const timer = setTimeout(() => {
+      void searchTmFuzzy(querySource, 60, 10)
+        .then((matches) => {
+          if (!cancelled) {
+            setFuzzyMatches(matches);
+            setIsSearchingFuzzy(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setFuzzyMatches([]);
+            setIsSearchingFuzzy(false);
+          }
+        });
+    }, 75);
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [activeSegment?.id, activeSegment?.source, tmVersion]);
 
@@ -538,54 +580,94 @@ export default function App() {
   const handleImportGlossaryCsv = useCallback(
     async (file: File) => {
       try {
+        if (file.size === 0) {
+          showToast('Yüklenen CSV dosyası boş (0 bayt).', 'error');
+          return;
+        }
         const text = await file.text();
         const parsed = parseGlossaryCsv(text);
         if (parsed.length === 0) {
-          showToast('CSV dosyasında geçerli terim bulunamadı.');
+          showToast(
+            'CSV dosyasında geçerli kaynak/hedef terim çifti bulunamadı.',
+            'error'
+          );
           return;
         }
         setProjectGlossaryTerms([...parsed, ...glossaryTerms]);
         showToast(`${parsed.length} terim CSV dosyasından içe aktarıldı.`);
-      } catch {
-        showToast('CSV terimce dosyası okunamadı.');
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'CSV terimce dosyası okunamadı.',
+          'error'
+        );
       }
     },
     [glossaryTerms, setProjectGlossaryTerms, showToast]
   );
 
-  const handleExportGlossaryCsv = useCallback(() => {
-    exportGlossaryAsCsv(activeProject.name, glossaryTerms);
-    showToast(`${glossaryTerms.length} terim (.csv) olarak dışa aktarıldı.`);
+  const handleExportGlossaryCsv = useCallback(async () => {
+    try {
+      const res = await exportGlossaryAsCsv(activeProject.name, glossaryTerms);
+      if (res.saved) {
+        showToast(`${glossaryTerms.length} terim (.csv) olarak dışa aktarıldı.`);
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'CSV terimce dışa aktarma başarısız oldu.',
+        'error'
+      );
+    }
   }, [activeProject.name, glossaryTerms, showToast]);
 
   const handleImportGlossaryTbx = useCallback(
     async (file: File) => {
       try {
+        if (file.size === 0) {
+          showToast('Yüklenen TBX dosyası boş (0 bayt).', 'error');
+          return;
+        }
         const text = await file.text();
         const parsed = parseGlossaryTbx(text, getLangIso(sourceLang));
         if (parsed.length === 0) {
-          showToast('TBX dosyasında geçerli <termEntry> kaydı bulunamadı.');
+          showToast(
+            'TBX dosyasında geçerli <termEntry> veya <conceptEntry> kaydı bulunamadı.',
+            'error'
+          );
           return;
         }
         setProjectGlossaryTerms([...parsed, ...glossaryTerms]);
         showToast(`${parsed.length} terim TBX dosyasından içe aktarıldı.`);
       } catch (err) {
         showToast(
-          err instanceof Error ? err.message : 'TBX dosyası içe aktarılamadı.'
+          err instanceof Error ? err.message : 'TBX dosyası içe aktarılamadı.',
+          'error'
         );
       }
     },
     [sourceLang, glossaryTerms, setProjectGlossaryTerms, showToast]
   );
 
-  const handleExportGlossaryTbx = useCallback(() => {
-    exportGlossaryAsTbx(
-      activeProject.name,
-      glossaryTerms,
-      getLangIso(sourceLang),
-      getLangIso(targetLang)
-    );
-    showToast(`${glossaryTerms.length} terim (.tbx) olarak dışa aktarıldı.`);
+  const handleExportGlossaryTbx = useCallback(async () => {
+    try {
+      const res = await exportGlossaryAsTbx(
+        activeProject.name,
+        glossaryTerms,
+        getLangIso(sourceLang),
+        getLangIso(targetLang)
+      );
+      if (res.saved) {
+        showToast(`${glossaryTerms.length} terim (.tbx) olarak dışa aktarıldı.`);
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'TBX terimce dışa aktarma başarısız oldu.',
+        'error'
+      );
+    }
   }, [activeProject.name, glossaryTerms, sourceLang, targetLang, showToast]);
 
   // Import .docx / .srt / .json / .xliff / .xlf -> auto-switches to Editor
@@ -634,7 +716,8 @@ export default function App() {
         );
       } catch (err) {
         showToast(
-          err instanceof Error ? err.message : 'Dosya içe aktarılamadı.'
+          err instanceof Error ? err.message : 'Dosya içe aktarılamadı.',
+          'error'
         );
       }
     },
@@ -938,7 +1021,8 @@ export default function App() {
     async (segmentId: string) => {
       if (!geminiSettings.apiKey.trim()) {
         showToast(
-          'AI Ön Çeviri için Ayarlar → AI & API sekmesinden Gemini API anahtarı ekleyin.'
+          'AI Ön Çeviri için Ayarlar → AI & API sekmesinden Gemini API anahtarı ekleyin.',
+          'error'
         );
         return;
       }
@@ -966,7 +1050,8 @@ export default function App() {
         showToast(
           err instanceof Error
             ? err.message
-            : 'AI ön çeviri sırasında hata oluştu.'
+            : 'AI ön çeviri sırasında hata oluştu.',
+          'error'
         );
       } finally {
         setTranslatingSegmentId(null);
@@ -990,7 +1075,8 @@ export default function App() {
   const handlePreTranslateEmptySegments = useCallback(async () => {
     if (!geminiSettings.apiKey.trim()) {
       showToast(
-        'Toplu AI Ön Çeviri için Ayarlar → AI & API sekmesinden Gemini API anahtarı ekleyin.'
+        'Toplu AI Ön Çeviri için Ayarlar → AI & API sekmesinden Gemini API anahtarı ekleyin.',
+        'error'
       );
       return;
     }
@@ -1002,7 +1088,7 @@ export default function App() {
       .filter((idx) => idx !== -1);
 
     if (emptyIndices.length === 0) {
-      showToast('Ön çevrilecek boş segment bulunamadı.');
+      showToast('Ön çevrilecek boş segment bulunamadı.', 'info');
       return;
     }
 
@@ -1012,6 +1098,7 @@ export default function App() {
 
     let workingSegments = [...segments];
     let completed = 0;
+    let skipped = 0;
 
     try {
       for (let i = 0; i < emptyIndices.length; i++) {
@@ -1021,23 +1108,43 @@ export default function App() {
         setBatchProgress({ current: i + 1, total: emptyIndices.length });
         setTranslatingSegmentId(seg.id);
 
-        const translated = await preTranslateSegmentWithContext({
-          segments: workingSegments,
-          segmentIndexInList: segIdx,
-          glossaryTerms,
-          settings: geminiSettings,
-          sourceLang,
-          targetLang,
-          signal: controller.signal,
-        });
+        try {
+          const translated = await preTranslateSegmentWithContext({
+            segments: workingSegments,
+            segmentIndexInList: segIdx,
+            glossaryTerms,
+            settings: geminiSettings,
+            sourceLang,
+            targetLang,
+            signal: controller.signal,
+          });
 
-        if (translated) {
-          workingSegments = applyAiTranslatedTarget(
-            seg.id,
-            translated,
-            workingSegments
-          );
-          completed++;
+          if (translated) {
+            workingSegments = applyAiTranslatedTarget(
+              seg.id,
+              translated,
+              workingSegments
+            );
+            completed++;
+          } else {
+            skipped++;
+          }
+        } catch (segErr) {
+          if (segErr instanceof DOMException && segErr.name === 'AbortError') {
+            throw segErr;
+          }
+          const msg = segErr instanceof Error ? segErr.message : '';
+          // Recover from single-segment malformed JSON / empty content errors without aborting the entire batch
+          const isRecoverableParseError =
+            msg.includes('JSON') ||
+            msg.includes('boş içerik') ||
+            msg.includes('çeviri metni üretmedi') ||
+            msg.includes('güvenlik');
+          if (isRecoverableParseError) {
+            skipped++;
+          } else {
+            throw segErr;
+          }
         }
 
         // Gentle throttle between sequential calls to avoid rate-limit spikes
@@ -1048,7 +1155,13 @@ export default function App() {
 
       if (controller.signal.aborted) {
         showToast(
-          `Toplu ön çeviri iptal edildi (${completed} segment çevrildi).`
+          `Toplu ön çeviri iptal edildi (${completed} segment çevrildi).`,
+          'info'
+        );
+      } else if (skipped > 0) {
+        showToast(
+          `${completed} segment AI ile ön çevrildi, ${skipped} segment yanıt hatası nedeniyle atlandı.`,
+          completed > 0 ? 'info' : 'error'
         );
       } else {
         showToast(
@@ -1058,14 +1171,17 @@ export default function App() {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         showToast(
-          `Toplu ön çeviri iptal edildi (${completed} segment çevrildi).`
+          `Toplu ön çeviri iptal edildi (${completed} segment çevrildi).`,
+          'info'
         );
       } else {
-        showToast(
+        const baseMsg =
           err instanceof Error
             ? err.message
-            : 'Toplu ön çeviri sırasında hata oluştu.'
-        );
+            : 'Toplu ön çeviri sırasında hata oluştu.';
+        const suffix =
+          completed > 0 ? ` (Tamamlanan ${completed} segment korundu.)` : '';
+        showToast(`${baseMsg}${suffix}`, 'error');
       }
     } finally {
       setTranslatingSegmentId(null);
@@ -1209,7 +1325,7 @@ export default function App() {
         setTmVersion((v) => v + 1);
         showToast('TM kaydı silindi.');
       } catch {
-        showToast('TM kaydı silinemedi.');
+        showToast('TM kaydı silinemedi.', 'error');
       }
     },
     [showToast]
@@ -1218,10 +1334,17 @@ export default function App() {
   const handleImportTmxFile = useCallback(
     async (file: File) => {
       try {
+        if (file.size === 0) {
+          showToast('Yüklenen TMX dosyası boş (0 bayt).', 'error');
+          return;
+        }
         const text = await file.text();
         const parsed = parseTmxXml(text, activeProject.name);
         if (parsed.length === 0) {
-          showToast('TMX dosyasında geçerli çeviri birimi (<tu>) bulunamadı.');
+          showToast(
+            'TMX dosyasında geçerli iki dilli çeviri birimi (<tu>/<tuv>) bulunamadı.',
+            'error'
+          );
           return;
         }
         const importedCount = await bulkUpsertTmEntries(parsed);
@@ -1231,7 +1354,8 @@ export default function App() {
         showToast(
           err instanceof Error
             ? err.message
-            : 'TMX dosyası içe aktarılamadı.'
+            : 'TMX dosyası içe aktarılamadı.',
+          'error'
         );
       }
     },
@@ -1242,15 +1366,26 @@ export default function App() {
     try {
       const allEntries = await listAllTmEntries();
       if (allEntries.length === 0) {
-        showToast('Dışa aktarılacak TM kaydı yok.');
+        showToast('Dışa aktarılacak TM kaydı yok.', 'info');
         return;
       }
-      downloadTmxFile(allEntries, getLangIso(sourceLang), getLangIso(targetLang));
-      showToast(
-        `${allEntries.length} TM kaydı (${sourceLang}→${targetLang} .tmx) olarak dışa aktarıldı.`
+      const res = await downloadTmxFile(
+        allEntries,
+        getLangIso(sourceLang),
+        getLangIso(targetLang)
       );
-    } catch {
-      showToast('TMX dışa aktarma sırasında hata oluştu.');
+      if (res.saved) {
+        showToast(
+          `${allEntries.length} TM kaydı (${sourceLang}→${targetLang} .tmx) olarak dışa aktarıldı.`
+        );
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'TMX dışa aktarma sırasında hata oluştu.',
+        'error'
+      );
     }
   }, [sourceLang, targetLang, showToast]);
 
@@ -1393,50 +1528,120 @@ export default function App() {
 
   // Export handlers
   const handleCopyTarget = useCallback(async () => {
-    await copyTargetToClipboard(activeProject.targetText);
-    showToast('Hedef çeviri panoya kopyalandı.');
+    try {
+      await copyTargetToClipboard(activeProject.targetText);
+      showToast('Hedef çeviri panoya kopyalandı.');
+    } catch {
+      showToast('Panoya kopyalama başarısız oldu.', 'error');
+    }
   }, [activeProject.targetText, showToast]);
 
   const handleDownloadOriginalFormat = useCallback(async () => {
     try {
-      await exportOriginalFormat(activeProject, segments);
-      showToast(
-        `Orijinal formatında (.${activeProject.importedFile?.format}) dışa aktarıldı.`
-      );
+      const res = await exportOriginalFormat(activeProject, segments);
+      if (res.saved) {
+        showToast(
+          `Orijinal formatında (.${activeProject.importedFile?.format}) dışa aktarıldı.`
+        );
+      }
     } catch (err) {
       showToast(
         err instanceof Error
           ? err.message
-          : 'Orijinal formatta dışa aktarma başarısız oldu.'
+          : 'Orijinal formatta dışa aktarma başarısız oldu.',
+        'error'
       );
     }
   }, [activeProject, segments, showToast]);
 
-  const handleDownloadTxt = useCallback(() => {
-    downloadTargetAsTxt(activeProject.name, activeProject.targetText);
-    showToast('Hedef çeviri (.txt) indirildi.');
+  const handleDownloadTxt = useCallback(async () => {
+    try {
+      const res = await downloadTargetAsTxt(
+        activeProject.name,
+        activeProject.targetText
+      );
+      if (res.saved) {
+        showToast('Hedef çeviri (.txt) kaydedildi.');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Metin (.txt) dışa aktarma başarısız oldu.',
+        'error'
+      );
+    }
   }, [activeProject.name, activeProject.targetText, showToast]);
 
-  const handleDownloadMarkdown = useCallback(() => {
-    downloadQaReportAsMarkdown(activeProject, segments, activeQa.issues);
-    showToast('QA raporu (.md) indirildi.');
+  const handleDownloadMarkdown = useCallback(async () => {
+    try {
+      const res = await downloadQaReportAsMarkdown(
+        activeProject,
+        segments,
+        activeQa.issues
+      );
+      if (res.saved) {
+        showToast('QA raporu (.md) kaydedildi.');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'QA raporu (.md) dışa aktarılamadı.',
+        'error'
+      );
+    }
   }, [activeProject, segments, activeQa.issues, showToast]);
 
-  const handleDownloadCsv = useCallback(() => {
-    downloadQaReportAsCsv(activeProject.name, activeQa.issues);
-    showToast('QA raporu (.csv) indirildi.');
+  const handleDownloadCsv = useCallback(async () => {
+    try {
+      const res = await downloadQaReportAsCsv(
+        activeProject.name,
+        activeQa.issues
+      );
+      if (res.saved) {
+        showToast('QA raporu (.csv) kaydedildi.');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'QA raporu (.csv) dışa aktarılamadı.',
+        'error'
+      );
+    }
   }, [activeProject.name, activeQa.issues, showToast]);
 
-  const handleExportMqmHtml = useCallback(() => {
-    downloadMqmHtmlReport(
-      activeProject,
-      segments,
-      activeQa.issues,
-      sourceLang,
-      targetLang
-    );
-    showToast('MQM QA Sertifikası (.html) indirildi — tarayıcıdan PDF yazdırabilirsiniz.');
-  }, [activeProject, segments, activeQa.issues, sourceLang, targetLang, showToast]);
+  const handleExportMqmHtml = useCallback(async () => {
+    try {
+      const res = await downloadMqmHtmlReport(
+        activeProject,
+        segments,
+        activeQa.issues,
+        sourceLang,
+        targetLang
+      );
+      if (res.saved) {
+        showToast(
+          'MQM QA Sertifikası (.html) kaydedildi — açıp PDF olarak yazdırabilirsiniz.'
+        );
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'MQM QA Sertifikası dışa aktarılamadı.',
+        'error'
+      );
+    }
+  }, [
+    activeProject,
+    segments,
+    activeQa.issues,
+    sourceLang,
+    targetLang,
+    showToast,
+  ]);
 
   const hasContent =
     segments.length > 0 ||
@@ -1502,9 +1707,10 @@ export default function App() {
         onGeminiButtonClick={handleGeminiButtonClick}
         onCopyTarget={handleCopyTarget}
         onDownloadOriginalFormat={() => void handleDownloadOriginalFormat()}
-        onDownloadTxt={handleDownloadTxt}
-        onDownloadMarkdown={handleDownloadMarkdown}
-        onDownloadCsv={handleDownloadCsv}
+        onDownloadTxt={() => void handleDownloadTxt()}
+        onDownloadMarkdown={() => void handleDownloadMarkdown()}
+        onDownloadCsv={() => void handleDownloadCsv()}
+        onDownloadMqmHtml={() => void handleExportMqmHtml()}
       />
 
       {/* App Shell: Collapsible Left Sidebar + Workspace Column */}
@@ -1644,7 +1850,7 @@ export default function App() {
                           onSelectIssue={handleSelectIssue}
                           onFocusSegment={handleFocusSegment}
                           onApplyFix={handleApplyFix}
-                          onExportMqmHtml={handleExportMqmHtml}
+                          onExportMqmHtml={() => void handleExportMqmHtml()}
                           onOpenSettings={() => openSettingsAtTab('ai-api')}
                           onEnableAi={() => {
                             handleSaveSettings({
@@ -1705,9 +1911,10 @@ export default function App() {
                 onDownloadOriginalFormat={() =>
                   void handleDownloadOriginalFormat()
                 }
-                onDownloadTxt={handleDownloadTxt}
-                onDownloadMarkdown={handleDownloadMarkdown}
-                onDownloadCsv={handleDownloadCsv}
+                onDownloadTxt={() => void handleDownloadTxt()}
+                onDownloadMarkdown={() => void handleDownloadMarkdown()}
+                onDownloadCsv={() => void handleDownloadCsv()}
+                onDownloadMqmHtml={() => void handleExportMqmHtml()}
               />
             )}
 
@@ -1721,9 +1928,9 @@ export default function App() {
                 onClearTerms={handleClearTerms}
                 onBulkAddTerms={handleBulkAddTerms}
                 onImportCsv={(file) => void handleImportGlossaryCsv(file)}
-                onExportCsv={handleExportGlossaryCsv}
+                onExportCsv={() => void handleExportGlossaryCsv()}
                 onImportTbx={(file) => void handleImportGlossaryTbx(file)}
-                onExportTbx={handleExportGlossaryTbx}
+                onExportTbx={() => void handleExportGlossaryTbx()}
               />
             )}
 
@@ -1762,13 +1969,25 @@ export default function App() {
         </div>
       </div>
 
-      {toastMessage && (
+      {toastState && (
         <div
-          role="status"
-          className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-[#111827]/95 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-2xl backdrop-blur-md"
+          role={toastState.variant === 'error' ? 'alert' : 'status'}
+          className={`fixed bottom-5 right-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border bg-[#111827]/95 px-4 py-2.5 text-xs font-medium shadow-2xl backdrop-blur-md ${
+            toastState.variant === 'error'
+              ? 'border-rose-500/50 text-rose-200'
+              : toastState.variant === 'info'
+                ? 'border-indigo-500/50 text-indigo-200'
+                : 'border-emerald-500/40 text-emerald-200'
+          }`}
         >
-          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-          <span>{toastMessage}</span>
+          {toastState.variant === 'error' ? (
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+          ) : toastState.variant === 'info' ? (
+            <Info className="h-4 w-4 shrink-0 text-indigo-400" />
+          ) : (
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+          )}
+          <span className="leading-relaxed">{toastState.message}</span>
         </div>
       )}
     </div>

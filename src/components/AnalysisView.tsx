@@ -25,7 +25,7 @@ interface AnalysisViewProps {
   targetLang: LanguageCode;
   segments: Segment[];
   tmVersion: number;
-  onNotify: (message: string) => void;
+  onNotify: (message: string, variant?: 'success' | 'error' | 'info') => void;
 }
 
 const BUCKET_COLORS: Record<MatchBucketKey, string> = {
@@ -145,15 +145,27 @@ export function AnalysisView({
             disabled={!result || result.totalSegments === 0}
             onClick={() => {
               if (!result) return;
-              exportAnalysisAsMarkdown(
+              void exportAnalysisAsMarkdown(
                 projectName,
                 langPairLabel,
                 result,
                 rates,
                 unitPrice,
                 currency
-              );
-              onNotify('Analiz raporu (.md) indirildi.');
+              )
+                .then((res) => {
+                  if (res.saved) {
+                    onNotify('Analiz raporu (.md) kaydedildi.');
+                  }
+                })
+                .catch((err) => {
+                  onNotify(
+                    err instanceof Error
+                      ? err.message
+                      : 'Analiz raporu (.md) dışa aktarılamadı.',
+                    'error'
+                  );
+                });
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-violet-500/50 hover:bg-slate-800 disabled:opacity-40"
           >
@@ -165,14 +177,26 @@ export function AnalysisView({
             disabled={!result || result.totalSegments === 0}
             onClick={() => {
               if (!result) return;
-              exportAnalysisAsCsv(
+              void exportAnalysisAsCsv(
                 projectName,
                 result,
                 rates,
                 unitPrice,
                 currency
-              );
-              onNotify('Analiz raporu (.csv) indirildi.');
+              )
+                .then((res) => {
+                  if (res.saved) {
+                    onNotify('Analiz raporu (.csv) kaydedildi.');
+                  }
+                })
+                .catch((err) => {
+                  onNotify(
+                    err instanceof Error
+                      ? err.message
+                      : 'Analiz raporu (.csv) dışa aktarılamadı.',
+                    'error'
+                  );
+                });
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-amber-500/50 hover:bg-slate-800 disabled:opacity-40"
           >
