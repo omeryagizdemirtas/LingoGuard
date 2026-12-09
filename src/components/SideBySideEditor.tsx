@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   ArrowDownUp,
   CheckCircle2,
+  ChevronDown,
   Circle,
   Clock,
+  Eraser,
   FileCode2,
   FileText,
   Film,
@@ -13,10 +15,15 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Lock,
+  MessageSquare,
+  RotateCcw,
   Search,
   Sparkles,
   SplitSquareVertical,
   StopCircle,
+  Trash2,
+  Unlock,
   Upload,
 } from 'lucide-react';
 import type {
@@ -33,6 +40,7 @@ import {
   replaceAllOutsideTags,
   replaceRangeInText,
 } from '../utils/tagUtils';
+import { ConfirmDialog } from './ConfirmDialog';
 import { FindReplaceBar, type FindScope } from './FindReplaceBar';
 import {
   compileGlossaryHighlighter,
@@ -45,7 +53,11 @@ export type SegmentFilter =
   | 'unconfirmed'
   | 'empty'
   | 'qa_errors'
-  | 'ai_translated';
+  | 'ai_translated'
+  | 'locked'
+  | 'commented';
+
+type ClearAction = 'targets' | 'reset';
 
 interface BatchProgress {
   current: number;
@@ -75,6 +87,10 @@ interface SideBySideEditorProps {
   onConfirmSegment: (segmentId: string) => void;
   onSegmentTargetChange: (segmentId: string, newTarget: string) => void;
   onBulkUpdateTargets: (updates: Record<string, string>) => void;
+  onToggleLockSegment: (segmentId: string) => void;
+  onSetSegmentComment: (segmentId: string, comment: string) => void;
+  onClearTargets: () => void;
+  onResetProject: () => void;
   issues: QaIssue[];
   highlightedSegmentId: string | null;
   highlightToken: number;
@@ -132,6 +148,8 @@ interface SegmentRowProps {
   onSegmentTargetChange: (segmentId: string, newTarget: string) => void;
   onToggleConfirmSegment: (segmentId: string) => void;
   onPreTranslateSegment: (segmentId: string) => void;
+  onToggleLockSegment: (segmentId: string) => void;
+  onSetSegmentComment: (segmentId: string, comment: string) => void;
   onInsertTerm: (segmentId: string, targetTerm: string) => void;
   onInsertTag: (segmentId: string, tag: string) => void;
   onKeyDown: (
@@ -165,6 +183,8 @@ const SegmentRow = memo(function SegmentRow({
   onSegmentTargetChange,
   onToggleConfirmSegment,
   onPreTranslateSegment,
+  onToggleLockSegment,
+  onSetSegmentComment,
   onInsertTerm,
   onInsertTag,
   onKeyDown,
@@ -172,6 +192,30 @@ const SegmentRow = memo(function SegmentRow({
   registerRowRef,
   registerTextareaRef,
 }: SegmentRowProps) {
+  // Row-local comment editor state (never touches sibling rows)
+  const [commentOpen, setCommentOpen] = useState(false);
+  const [commentDraft, setCommentDraft] = useState('');
+
+  const isLocked = Boolean(segment.locked);
+  const comment = segment.comment ?? '';
+  const hasComment = comment.trim().length > 0;
+
+  const openCommentEditor = () => {
+    setCommentDraft(comment);
+    setCommentOpen(true);
+  };
+
+  const saveComment = () => {
+    onSetSegmentComment(segment.id, commentDraft);
+    setCommentOpen(false);
+  };
+
+  const deleteComment = () => {
+    onSetSegmentComment(segment.id, '');
+    setCommentDraft('');
+    setCommentOpen(false);
+  };
+
   const hasCritical = (issueCounts?.critical ?? 0) > 0;
   const hasWarning = (issueCounts?.warning ?? 0) > 0;
   const hasSuggestion = (issueCounts?.suggestion ?? 0) > 0;
@@ -202,7 +246,9 @@ const SegmentRow = memo(function SegmentRow({
           ? 'segment-highlight-pulse bg-indigo-500/12 ring-2 ring-inset ring-indigo-500/80'
           : hasSearchMatch
             ? 'bg-amber-500/[0.06] ring-1 ring-inset ring-amber-500/40'
-            : isConfirmed
+            : isLocked
+              ? 'bg-slate-900/40 hover:bg-slate-800/30'
+              : isConfirmed
               ? 'bg-emerald-500/[0.03] hover:bg-emerald-500/[0.06]'
               : hasCritical || hasSubtitleAlert
                 ? 'bg-rose-500/[0.03] hover:bg-slate-800/35'
@@ -271,6 +317,15 @@ const SegmentRow = memo(function SegmentRow({
           </span>
 
           <div className="flex flex-wrap items-center gap-1">
+            {isLocked && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200"
+                title="Kilitli segment — toplu işlemler ve yayılım bu segmente dokunmaz"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                Kilit
+              </span>
+            )}
             {isAiDraft && !isConfirmed && (
               <span
                 className="inline-flex items-center gap-0.5 rounded border border-violet-500/40 bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200"
@@ -342,12 +397,24 @@ const SegmentRow = memo(function SegmentRow({
         </div>
 
         {/* Target Segment */}
-        <div>
+        <div className="relative">
+          {isLocked && (
+            <span
+              className="pointer-events-none absolute right-2 top-2 z-[1] inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200/90"
+              aria-hidden="true"
+            >
+              <Lock className="h-2.5 w-2.5" />
+              Salt-okunur
+            </span>
+          )}
           <textarea
             ref={(el) => registerTextareaRef(segment.id, el)}
             aria-label={`Hedef segment ${segment.index}`}
+            aria-readonly={isLocked}
+            readOnly={isLocked}
             value={segment.target}
             onChange={(e) => {
+              if (isLocked) return;
               onSegmentTargetChange(segment.id, e.target.value);
               onRecordCursor(segment.id, e.target);
             }}
@@ -366,12 +433,16 @@ const SegmentRow = memo(function SegmentRow({
               Math.ceil((segment.target.length || 40) / 50)
             )}
             placeholder={
-              isSubtitleMode
-                ? 'Altyazı çevirisini buraya yazın (satır kırmak için Enter)...'
-                : 'Çeviri eksik — yazın veya Alt+T ile AI Çevir kullanın...'
+              isLocked
+                ? 'Kilitli segment — düzenlemek için kilidi açın (Ctrl+L)'
+                : isSubtitleMode
+                  ? 'Altyazı çevirisini buraya yazın (satır kırmak için Enter)...'
+                  : 'Çeviri eksik — yazın veya Alt+T ile AI Çevir kullanın...'
             }
             className={`w-full resize-y rounded-lg border px-3 py-2 text-sm leading-relaxed transition focus:outline-none focus:ring-2 ${
-              isEmptyTarget
+              isLocked
+                ? 'cursor-default border-slate-700/50 bg-slate-900/50 pr-24 text-slate-400 opacity-80 placeholder-slate-600 focus:border-amber-500/40 focus:ring-amber-500/15'
+                : isEmptyTarget
                 ? 'border-rose-500/50 bg-rose-950/20 text-slate-100 placeholder-rose-300/60 focus:border-rose-400 focus:ring-rose-500/20'
                 : hasSubtitleAlert
                   ? 'border-amber-500/50 bg-[#0B0F19] text-slate-100 focus:border-amber-400 focus:ring-amber-500/20'
@@ -420,14 +491,21 @@ const SegmentRow = memo(function SegmentRow({
           <button
             type="button"
             disabled={
-              isTranslatingThis || isBatchRunning || !segment.source.trim()
+              isLocked ||
+              isTranslatingThis ||
+              isBatchRunning ||
+              !segment.source.trim()
             }
             onClick={(e) => {
               e.stopPropagation();
               onPreTranslateSegment(segment.id);
             }}
             aria-label={`Segment ${segment.index} için AI Çevir`}
-            title="Bağlamlı AI Ön Çevir (Alt+T)"
+            title={
+              isLocked
+                ? 'Kilitli segment — AI Çevir devre dışı'
+                : 'Bağlamlı AI Ön Çevir (Alt+T)'
+            }
             className="inline-flex items-center justify-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2 py-1.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {isTranslatingThis ? (
@@ -442,8 +520,149 @@ const SegmentRow = memo(function SegmentRow({
               </>
             )}
           </button>
+
+          {/* Compact Lock + Comment icon buttons */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleLockSegment(segment.id);
+              }}
+              aria-pressed={isLocked}
+              aria-label={
+                isLocked
+                  ? `Segment ${segment.index} kilidini aç`
+                  : `Segment ${segment.index} kilitle`
+              }
+              title={
+                isLocked
+                  ? 'Kilitli — Kilidi açmak için tıklayın (Ctrl+L)'
+                  : 'Segmenti kilitle (Ctrl+L)'
+              }
+              className={`inline-flex flex-1 items-center justify-center rounded-lg border px-2 py-1.5 transition ${
+                isLocked
+                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                  : 'border-slate-800 bg-slate-900/70 text-slate-500 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {isLocked ? (
+                <Lock className="h-3.5 w-3.5" />
+              ) : (
+                <Unlock className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (commentOpen) {
+                  setCommentOpen(false);
+                } else {
+                  openCommentEditor();
+                }
+              }}
+              aria-expanded={commentOpen}
+              aria-label={`Segment ${segment.index} notu`}
+              title={hasComment ? `Not: ${comment}` : 'Not / yorum ekle'}
+              className={`relative inline-flex flex-1 items-center justify-center rounded-lg border px-2 py-1.5 transition ${
+                commentOpen
+                  ? 'border-violet-500/50 bg-violet-500/20 text-violet-200'
+                  : hasComment
+                    ? 'border-violet-500/35 bg-violet-500/10 text-violet-300 hover:bg-violet-500/20'
+                    : 'border-slate-800 bg-slate-900/70 text-slate-500 hover:border-slate-700 hover:bg-slate-800 hover:text-slate-200'
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              {hasComment && (
+                <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-violet-400 ring-2 ring-[#111827]" />
+              )}
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Inline Comment / Note Editor */}
+      {commentOpen ? (
+        <div
+          className="rounded-lg border border-violet-500/30 bg-violet-950/20 p-2.5 md:ml-[66px]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-violet-200">
+              <MessageSquare className="h-3.5 w-3.5" />
+              Segment #{segment.index} Notu
+            </span>
+            <span className="hidden font-mono text-[10px] text-slate-500 sm:inline">
+              Ctrl+Enter: Kaydet • Esc: Kapat
+            </span>
+          </div>
+          <textarea
+            autoFocus
+            value={commentDraft}
+            onChange={(e) => setCommentDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                saveComment();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setCommentOpen(false);
+              }
+            }}
+            rows={2}
+            placeholder="Çevirmen / redaktör notu ekleyin (örn. terim teyidi, müşteri sorusu)..."
+            className="w-full resize-y rounded-md border border-slate-700/70 bg-[#0B0F19] px-2.5 py-1.5 text-xs leading-relaxed text-slate-100 placeholder-slate-600 focus:border-violet-500 focus:outline-none focus:ring-2 focus:ring-violet-500/20"
+          />
+          <div className="mt-2 flex items-center justify-end gap-1.5">
+            {hasComment && (
+              <button
+                type="button"
+                onClick={deleteComment}
+                className="mr-auto inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3 w-3" />
+                Notu Sil
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setCommentOpen(false)}
+              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800"
+            >
+              İptal
+            </button>
+            <button
+              type="button"
+              disabled={commentDraft.trim() === comment.trim()}
+              onClick={saveComment}
+              className="rounded-md bg-violet-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Kaydet
+            </button>
+          </div>
+        </div>
+      ) : (
+        hasComment && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openCommentEditor();
+            }}
+            title="Notu düzenlemek için tıklayın"
+            className="flex items-start gap-1.5 rounded-md border border-violet-500/20 bg-violet-500/[0.06] px-2.5 py-1.5 text-left text-[11px] leading-relaxed text-violet-200/90 transition hover:bg-violet-500/10 md:ml-[66px]"
+          >
+            <MessageSquare className="mt-0.5 h-3 w-3 shrink-0 text-violet-400" />
+            <span className="line-clamp-2 whitespace-pre-wrap break-words">
+              {comment}
+            </span>
+          </button>
+        )
+      )}
     </div>
   );
 });
@@ -465,6 +684,10 @@ export function SideBySideEditor({
   onConfirmSegment,
   onSegmentTargetChange,
   onBulkUpdateTargets,
+  onToggleLockSegment,
+  onSetSegmentComment,
+  onClearTargets,
+  onResetProject,
   issues,
   highlightedSegmentId,
   highlightToken,
@@ -475,6 +698,34 @@ export function SideBySideEditor({
   onNotify,
 }: SideBySideEditorProps) {
   const [activeFilter, setActiveFilter] = useState<SegmentFilter>('all');
+
+  // "Temizle" dropdown + confirmation modal state
+  const [clearMenuOpen, setClearMenuOpen] = useState(false);
+  const [pendingClear, setPendingClear] = useState<ClearAction | null>(null);
+  const clearMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!clearMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        clearMenuRef.current &&
+        !clearMenuRef.current.contains(e.target as Node)
+      ) {
+        setClearMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setClearMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [clearMenuOpen]);
+
+  const closeConfirmDialog = useCallback(() => setPendingClear(null), []);
 
   // Find & Replace bar state
   const [findOpen, setFindOpen] = useState(false);
@@ -525,20 +776,32 @@ export function SideBySideEditor({
   const filterCounts = useMemo(() => {
     let unconfirmed = 0;
     let empty = 0;
+    let emptyUnlocked = 0;
     let qaErrors = 0;
     let aiTranslated = 0;
+    let locked = 0;
+    let commented = 0;
     for (const s of segments) {
+      const isEmpty = s.source.trim().length > 0 && s.target.trim().length === 0;
       if (!confirmedSegmentIds[s.id]) unconfirmed++;
-      if (s.source.trim().length > 0 && s.target.trim().length === 0) empty++;
+      if (isEmpty) {
+        empty++;
+        if (!s.locked) emptyUnlocked++;
+      }
       if (issuesBySegment.has(s.id)) qaErrors++;
       if (aiTranslatedSegmentIds[s.id]) aiTranslated++;
+      if (s.locked) locked++;
+      if (s.comment && s.comment.trim()) commented++;
     }
     return {
       all: segments.length,
       unconfirmed,
       empty,
+      emptyUnlocked,
       qa_errors: qaErrors,
       ai_translated: aiTranslated,
+      locked,
+      commented,
     };
   }, [segments, confirmedSegmentIds, issuesBySegment, aiTranslatedSegmentIds]);
 
@@ -554,6 +817,10 @@ export function SideBySideEditor({
         return segments.filter((s) => issuesBySegment.has(s.id));
       case 'ai_translated':
         return segments.filter((s) => Boolean(aiTranslatedSegmentIds[s.id]));
+      case 'locked':
+        return segments.filter((s) => Boolean(s.locked));
+      case 'commented':
+        return segments.filter((s) => Boolean(s.comment && s.comment.trim()));
       default:
         return segments;
     }
@@ -677,11 +944,12 @@ export function SideBySideEditor({
     return results;
   }, [findOpen, findQuery, segments, findScope, caseSensitive, showReplace]);
 
-  // Target-only tag-safe match count (for Replace / Replace All)
+  // Target-only tag-safe match count (for Replace / Replace All) — locked segments are excluded
   const targetMatches = useMemo<FlatMatch[]>(() => {
     if (!findOpen || !findQuery) return [];
     const results: FlatMatch[] = [];
     for (const seg of segments) {
+      if (seg.locked) continue;
       for (const r of findMatchesInText(
         seg.target,
         findQuery,
@@ -749,7 +1017,7 @@ export function SideBySideEditor({
         : targetMatches[0];
 
     const seg = segments.find((s) => s.id === targetMatch.segmentId);
-    if (!seg) return;
+    if (!seg || seg.locked) return;
 
     const updated = replaceRangeInText(
       seg.target,
@@ -765,6 +1033,7 @@ export function SideBySideEditor({
     if (!findQuery || targetMatches.length === 0) return;
     const updates: Record<string, string> = {};
     let totalReplaced = 0;
+    let skippedLocked = 0;
 
     for (const seg of segments) {
       const res = replaceAllOutsideTags(
@@ -774,6 +1043,10 @@ export function SideBySideEditor({
         caseSensitive
       );
       if (res.count > 0) {
+        if (seg.locked) {
+          skippedLocked++;
+          continue;
+        }
         updates[seg.id] = res.text;
         totalReplaced += res.count;
       }
@@ -781,7 +1054,13 @@ export function SideBySideEditor({
 
     if (totalReplaced > 0) {
       onBulkUpdateTargets(updates);
-      onNotify(`${totalReplaced} eşleşme değiştirildi (etiketler korundu).`);
+      onNotify(
+        `${totalReplaced} eşleşme değiştirildi (etiketler korundu)${
+          skippedLocked > 0
+            ? ` — ${skippedLocked} kilitli segment atlandı`
+            : ''
+        }.`
+      );
     }
   };
 
@@ -864,6 +1143,10 @@ export function SideBySideEditor({
     (segmentId: string, targetTerm: string) => {
       const segment = segmentsByIdRef.current.get(segmentId);
       if (!segment) return;
+      if (segment.locked) {
+        onNotify(`Segment #${segment.index} kilitli — terim eklenmedi.`);
+        return;
+      }
       const currentVal = segment.target;
       let { start, end } = getInsertionRange(segment);
 
@@ -894,13 +1177,23 @@ export function SideBySideEditor({
         before.length + insertion.length
       );
     },
-    [isStructuredFile, segmentationMode, getInsertionRange, commitInsertion]
+    [
+      isStructuredFile,
+      segmentationMode,
+      getInsertionRange,
+      commitInsertion,
+      onNotify,
+    ]
   );
 
   const handleInsertTag = useCallback(
     (segmentId: string, tag: string) => {
       const segment = segmentsByIdRef.current.get(segmentId);
       if (!segment) return;
+      if (segment.locked) {
+        onNotify(`Segment #${segment.index} kilitli — etiket eklenmedi.`);
+        return;
+      }
       const currentVal = segment.target;
       const { start, end } = getInsertionRange(segment);
       const before = currentVal.slice(0, start);
@@ -908,7 +1201,7 @@ export function SideBySideEditor({
       const nextValue = before + tag + after;
       commitInsertion(segmentId, nextValue, before.length + tag.length);
     },
-    [getInsertionRange, commitInsertion]
+    [getInsertionRange, commitInsertion, onNotify]
   );
 
   const handleSegmentKeyDown = useCallback(
@@ -927,6 +1220,19 @@ export function SideBySideEditor({
         e.preventDefault();
         e.stopPropagation();
         onPreTranslateSegment(segmentId);
+        return;
+      }
+
+      // Ctrl+L -> Lock / Unlock this segment
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'l'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleLockSegment(segmentId);
         return;
       }
 
@@ -954,7 +1260,7 @@ export function SideBySideEditor({
         }
       }
     },
-    [onPreTranslateSegment, onConfirmSegment, onSelectSegment]
+    [onPreTranslateSegment, onConfirmSegment, onSelectSegment, onToggleLockSegment]
   );
 
   const matchSegmentIds = useMemo(
@@ -1003,9 +1309,9 @@ export function SideBySideEditor({
             <>
               <button
                 type="button"
-                disabled={isBatchRunning || filterCounts.empty === 0}
+                disabled={isBatchRunning || filterCounts.emptyUnlocked === 0}
                 onClick={onPreTranslateEmptySegments}
-                title="Boş hedef segmentleri bağlam, terimce ve TM ile toplu ön çevir"
+                title="Boş hedef segmentleri bağlam, terimce ve TM ile toplu ön çevir (kilitli segmentler atlanır)"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-violet-200 transition hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {batchProgress ? (
@@ -1015,7 +1321,9 @@ export function SideBySideEditor({
                 )}
                 <span>
                   Boşları Ön Çevir
-                  {filterCounts.empty > 0 ? ` (${filterCounts.empty})` : ''}
+                  {filterCounts.emptyUnlocked > 0
+                    ? ` (${filterCounts.emptyUnlocked})`
+                    : ''}
                 </span>
               </button>
 
@@ -1041,6 +1349,79 @@ export function SideBySideEditor({
                 <Search className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Bul / Değiştir</span>
               </button>
+
+              {/* "Temizle" dropdown: Hedefleri Temizle / Projeyi Sıfırla */}
+              <div className="relative" ref={clearMenuRef}>
+                <button
+                  type="button"
+                  disabled={isBatchRunning}
+                  onClick={() => setClearMenuOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={clearMenuOpen}
+                  title="Hedefleri temizle veya projeyi sıfırla"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    clearMenuOpen
+                      ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                      : 'border-slate-700/80 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <Eraser className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Temizle</span>
+                  <ChevronDown
+                    className={`h-3 w-3 transition ${
+                      clearMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {clearMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full z-30 mt-1.5 w-64 overflow-hidden rounded-xl border border-slate-800 bg-[#111827] p-1 shadow-2xl"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setClearMenuOpen(false);
+                        setPendingClear('targets');
+                      }}
+                      className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-slate-800/80"
+                    >
+                      <Eraser className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      <span>
+                        <span className="block text-xs font-semibold text-slate-100">
+                          Hedefleri Temizle
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-slate-400">
+                          Kilitli olmayan hedefleri ve onay durumlarını siler;
+                          kaynak metinler korunur.
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setClearMenuOpen(false);
+                        setPendingClear('reset');
+                      }}
+                      className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-rose-500/10"
+                    >
+                      <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                      <span>
+                        <span className="block text-xs font-semibold text-rose-200">
+                          Projeyi Sıfırla
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-slate-400">
+                          Aktif sekmedeki tüm segmentleri (kaynak + hedef)
+                          tamamen temizler.
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -1120,6 +1501,12 @@ export function SideBySideEditor({
                   label: 'AI Ön Çeviri',
                   count: filterCounts.ai_translated,
                 },
+                { id: 'locked', label: 'Kilitli', count: filterCounts.locked },
+                {
+                  id: 'commented',
+                  label: 'Yorumlu',
+                  count: filterCounts.commented,
+                },
               ] as const
             ).map((f) => {
               const isSelected = activeFilter === f.id;
@@ -1133,9 +1520,11 @@ export function SideBySideEditor({
                     isSelected
                       ? f.id === 'qa_errors'
                         ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-500/40'
-                        : f.id === 'ai_translated'
+                        : f.id === 'ai_translated' || f.id === 'commented'
                           ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/40'
-                          : 'bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-500/40'
+                          : f.id === 'locked'
+                            ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40'
+                            : 'bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-500/40'
                       : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'
                   }`}
                 >
@@ -1155,7 +1544,7 @@ export function SideBySideEditor({
           </div>
 
           <span className="hidden font-mono text-[10px] text-slate-500 xl:inline">
-            Alt+T: AI Çevir • Ctrl+F: Bul • Ctrl+H: Değiştir
+            Alt+T: AI Çevir • Ctrl+L: Kilit • Ctrl+F: Bul • Ctrl+H: Değiştir
           </span>
         </div>
       )}
@@ -1250,7 +1639,7 @@ export function SideBySideEditor({
           <div className="hidden grid-cols-[54px_1fr_1fr_98px] gap-3 bg-[#0D1322] px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 md:grid">
             <div>#</div>
             <div>Kaynak Segment</div>
-            <div>Hedef Segment (Ctrl+Enter • Alt+T)</div>
+            <div>Hedef Segment (Ctrl+Enter • Alt+T • Ctrl+L)</div>
             <div className="text-center">İşlem</div>
           </div>
 
@@ -1278,6 +1667,8 @@ export function SideBySideEditor({
               onSegmentTargetChange={onSegmentTargetChange}
               onToggleConfirmSegment={onToggleConfirmSegment}
               onPreTranslateSegment={onPreTranslateSegment}
+              onToggleLockSegment={onToggleLockSegment}
+              onSetSegmentComment={onSetSegmentComment}
               onInsertTerm={handleInsertGlossaryTerm}
               onInsertTag={handleInsertTag}
               onKeyDown={handleSegmentKeyDown}
@@ -1288,6 +1679,59 @@ export function SideBySideEditor({
           ))}
         </div>
       )}
+
+      {/* Destructive action confirmation (dark-theme modal instead of window.confirm) */}
+      <ConfirmDialog
+        isOpen={pendingClear !== null}
+        variant={pendingClear === 'reset' ? 'danger' : 'warning'}
+        title={
+          pendingClear === 'reset'
+            ? 'Projeyi sıfırlamak istediğinize emin misiniz?'
+            : 'Hedef metinler temizlensin mi?'
+        }
+        description={
+          pendingClear === 'reset' ? (
+            <>
+              Aktif sekmedeki{' '}
+              <strong className="text-slate-200">
+                {segments.length} segmentin
+              </strong>{' '}
+              kaynak ve hedef metinleri, onay durumları, kilitleri ve notları
+              kalıcı olarak silinecek. Bu işlem geri alınamaz.
+            </>
+          ) : (
+            <>
+              Kilitli olmayan{' '}
+              <strong className="text-slate-200">
+                {segments.length - filterCounts.locked} segmentin
+              </strong>{' '}
+              hedef metni ve onay durumu temizlenecek; kaynak metinler korunur.
+              {filterCounts.locked > 0 && (
+                <>
+                  {' '}
+                  <span className="text-amber-300">
+                    {filterCounts.locked} kilitli segmente dokunulmayacak.
+                  </span>
+                </>
+              )}
+            </>
+          )
+        }
+        confirmLabel={
+          pendingClear === 'reset' ? 'Projeyi Sıfırla' : 'Hedefleri Temizle'
+        }
+        onCancel={closeConfirmDialog}
+        onConfirm={() => {
+          const action = pendingClear;
+          setPendingClear(null);
+          if (action === 'reset') {
+            setActiveFilter('all');
+            onResetProject();
+          } else if (action === 'targets') {
+            onClearTargets();
+          }
+        }}
+      />
     </section>
   );
 }

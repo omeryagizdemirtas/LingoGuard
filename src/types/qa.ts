@@ -102,6 +102,9 @@ export interface Segment {
   source: string;
   target: string;
   meta?: SegmentMeta;
+  // v1.1.0 — optional for backward compatibility with older saved projects
+  locked?: boolean;
+  comment?: string;
 }
 
 export interface GlossaryTerm {
@@ -157,6 +160,10 @@ export interface QaEditorSettings {
   checkTags: boolean;
   checkInconsistency: boolean;
   autoSaveToTmOnConfirm: boolean;
+  // v1.1.0 — Auto-Propagation of confirmed translations to repeated source segments
+  autoPropagation: boolean;
+  autoPropagationOverwriteConfirmed: boolean;
+  autoPropagationConfirm: boolean;
 }
 
 export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
@@ -170,6 +177,9 @@ export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
   checkTags: true,
   checkInconsistency: true,
   autoSaveToTmOnConfirm: true,
+  autoPropagation: true,
+  autoPropagationOverwriteConfirmed: false,
+  autoPropagationConfirm: false,
 };
 
 export interface Project {
@@ -184,6 +194,10 @@ export interface Project {
   segmentationMode: SegmentationMode;
   confirmedSegmentIds: Record<string, boolean>;
   aiTranslatedSegmentIds?: Record<string, boolean>;
+  // v1.1.0 — lock / comment maps for plain-text (derived) segments.
+  // Structured (imported) projects store these inline on `structuredSegments`.
+  lockedSegmentIds?: Record<string, boolean>;
+  segmentComments?: Record<string, string>;
   importedFile?: ImportedFileInfo;
   structuredSegments?: Segment[];
   updatedAt: number;

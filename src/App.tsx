@@ -19,6 +19,7 @@ import { Sidebar, type NavSection } from './components/Sidebar';
 import { SideBySideEditor } from './components/SideBySideEditor';
 import { TmManagerView } from './components/TmManagerView';
 import { TmPanel } from './components/TmPanel';
+import { useEventCallback } from './hooks/useEventCallback';
 import {
   SAMPLE_GLOSSARY,
   SAMPLE_GLOSSARY_ENTRIES,
@@ -99,6 +100,21 @@ const EMPTY_QA_STATE: ProjectQaState = {
   hasRunQa: false,
   aiError: null,
 };
+
+/**
+ * Writes an updated segment list back into the project, keeping
+ * structured (imported) and plain-text projects in sync.
+ */
+function applySegmentsToProject(p: Project, updated: Segment[]): Project {
+  if (p.importedFile) {
+    return {
+      ...p,
+      structuredSegments: updated,
+      targetText: updated.map((s) => s.target).join('\n'),
+    };
+  }
+  return { ...p, targetText: reconstructTargetText(updated) };
+}
 
 function getLangIso(code: LanguageCode): string {
   return LANGUAGE_OPTIONS.find((l) => l.code === code)?.iso ?? 'en-US';
@@ -357,6 +373,10 @@ export default function App() {
     [activeProject.id]
   );
 
+  // Structural-sharing cache for derived (plain-text) segments: unchanged segments keep
+  // their previous object identity so React.memo(SegmentRow) skips re-rendering them.
+  const derivedSegmentCacheRef = useRef<Map<string, Segment>>(new Map());
+
   const segments = useMemo(() => {
     if (
       activeProject.importedFile &&
@@ -364,17 +384,49 @@ export default function App() {
     ) {
       return activeProject.structuredSegments;
     }
-    return buildSegments(
+    const built = buildSegments(
       activeProject.sourceText,
       activeProject.targetText,
       activeProject.segmentationMode
     );
+    const locks = activeProject.lockedSegmentIds ?? {};
+    const comments = activeProject.segmentComments ?? {};
+    const prevCache = derivedSegmentCacheRef.current;
+    const nextCache = new Map<string, Segment>();
+
+    const result = built.map((seg) => {
+      const locked = locks[seg.id] ? true : undefined;
+      const comment = comments[seg.id] ? comments[seg.id] : undefined;
+      const prev = prevCache.get(seg.id);
+      const reusable =
+        prev !== undefined &&
+        prev.index === seg.index &&
+        prev.lineGroup === seg.lineGroup &&
+        prev.source === seg.source &&
+        prev.target === seg.target &&
+        prev.locked === locked &&
+        prev.comment === comment;
+      const finalSeg: Segment = reusable
+        ? prev
+        : {
+            ...seg,
+            ...(locked ? { locked } : {}),
+            ...(comment ? { comment } : {}),
+          };
+      nextCache.set(seg.id, finalSeg);
+      return finalSeg;
+    });
+
+    derivedSegmentCacheRef.current = nextCache;
+    return result;
   }, [
     activeProject.importedFile,
     activeProject.structuredSegments,
     activeProject.sourceText,
     activeProject.targetText,
     activeProject.segmentationMode,
+    activeProject.lockedSegmentIds,
+    activeProject.segmentComments,
   ]);
 
   const glossaryTerms = useMemo(
@@ -689,6 +741,9 @@ export default function App() {
             importedFile: payload.importedFile,
             structuredSegments: payload.segments,
             confirmedSegmentIds: {},
+            aiTranslatedSegmentIds: {},
+            lockedSegmentIds: {},
+            segmentComments: {},
           }));
           updateActiveQa(() => EMPTY_QA_STATE);
         } else {
@@ -941,47 +996,28 @@ export default function App() {
     targetLang,
   ]);
 
-  const handleSegmentTargetChange = useCallback(
+  // Stable identity (useEventCallback) so memoized rows are not invalidated on every keystroke.
+  const handleSegmentTargetChange = useEventCallback(
     (segmentId: string, newTarget: string) => {
+      const current = segments.find((s) => s.id === segmentId);
+      if (!current || current.locked) return; // locked segments are read-only
+
       const updatedSegments = segments.map((seg) =>
         seg.id === segmentId ? { ...seg, target: newTarget } : seg
       );
-
-      if (activeProject.importedFile) {
-        const syncedTargetText = updatedSegments.map((s) => s.target).join('\n');
-        updateActiveProject((p) => ({
-          ...p,
-          structuredSegments: updatedSegments,
-          targetText: syncedTargetText,
-        }));
-      } else {
-        const nextTargetText = reconstructTargetText(updatedSegments);
-        updateActiveProject((p) => ({ ...p, targetText: nextTargetText }));
-      }
-    },
-    [segments, activeProject.importedFile, updateActiveProject]
+      updateActiveProject((p) => applySegmentsToProject(p, updatedSegments));
+    }
   );
 
-  const handleBulkUpdateTargets = useCallback(
+  const handleBulkUpdateTargets = useEventCallback(
     (updates: Record<string, string>) => {
       const updatedSegments = segments.map((seg) =>
-        updates[seg.id] !== undefined ? { ...seg, target: updates[seg.id] } : seg
+        updates[seg.id] !== undefined && !seg.locked
+          ? { ...seg, target: updates[seg.id] }
+          : seg
       );
-
-      if (activeProject.importedFile) {
-        updateActiveProject((p) => ({
-          ...p,
-          structuredSegments: updatedSegments,
-          targetText: updatedSegments.map((s) => s.target).join('\n'),
-        }));
-      } else {
-        updateActiveProject((p) => ({
-          ...p,
-          targetText: reconstructTargetText(updatedSegments),
-        }));
-      }
-    },
-    [segments, activeProject.importedFile, updateActiveProject]
+      updateActiveProject((p) => applySegmentsToProject(p, updatedSegments));
+    }
   );
 
   const applyAiTranslatedTarget = useCallback(
@@ -1029,6 +1065,13 @@ export default function App() {
 
       const idx = segments.findIndex((s) => s.id === segmentId);
       if (idx === -1) return;
+      if (segments[idx].locked) {
+        showToast(
+          `Segment #${segments[idx].index} kilitli — AI Ön Çeviri uygulanmadı.`,
+          'info'
+        );
+        return;
+      }
 
       setTranslatingSegmentId(segmentId);
       try {
@@ -1068,6 +1111,13 @@ export default function App() {
     ]
   );
 
+  // Stable per-row wrapper (avoids re-creating an inline arrow on every App render)
+  const handlePreTranslateSegmentStable = useEventCallback(
+    (segmentId: string) => {
+      void handlePreTranslateSegment(segmentId);
+    }
+  );
+
   const handleCancelBatchPreTranslate = useCallback(() => {
     batchAbortRef.current?.abort();
   }, []);
@@ -1083,7 +1133,11 @@ export default function App() {
 
     const emptyIndices = segments
       .map((s, idx) =>
-        s.source.trim().length > 0 && s.target.trim().length === 0 ? idx : -1
+        !s.locked &&
+        s.source.trim().length > 0 &&
+        s.target.trim().length === 0
+          ? idx
+          : -1
       )
       .filter((idx) => idx !== -1);
 
@@ -1201,6 +1255,13 @@ export default function App() {
   const handleApplyTmTarget = useCallback(
     (targetText: string, label?: string) => {
       if (!activeSegment) return;
+      if (activeSegment.locked) {
+        showToast(
+          `Segment #${activeSegment.index} kilitli — TM çevirisi uygulanmadı.`,
+          'info'
+        );
+        return;
+      }
       handleSegmentTargetChange(activeSegment.id, targetText);
       showToast(
         label
@@ -1285,38 +1346,221 @@ export default function App() {
     handleApplyTmTarget,
   ]);
 
-  const handleToggleConfirmSegment = useCallback(
+  /**
+   * Confirms a segment and (optionally) auto-propagates its translation to every
+   * other unlocked segment with the exact same trimmed source text.
+   */
+  const confirmSegmentWithPropagation = useEventCallback(
     (segmentId: string) => {
-      const wasConfirmed = Boolean(activeProject.confirmedSegmentIds[segmentId]);
-      updateActiveProject((p) => {
-        const nextMap = { ...p.confirmedSegmentIds };
-        if (nextMap[segmentId]) {
-          delete nextMap[segmentId];
-        } else {
-          nextMap[segmentId] = true;
+      const seg = segments.find((s) => s.id === segmentId);
+      if (!seg) return;
+
+      const confirmedMap = activeProject.confirmedSegmentIds;
+      const sourceKey = seg.source.trim();
+      const translation = seg.target;
+      const propagateConfirm = qaEditorSettings.autoPropagationConfirm;
+      const propagatedIds = new Set<string>();
+
+      if (
+        qaEditorSettings.autoPropagation &&
+        sourceKey.length > 0 &&
+        translation.trim().length > 0
+      ) {
+        for (const other of segments) {
+          if (other.id === seg.id || other.locked) continue;
+          if (other.source.trim() !== sourceKey) continue;
+
+          const isConfirmed = Boolean(confirmedMap[other.id]);
+          const isEmpty = other.target.trim().length === 0;
+          if (
+            !qaEditorSettings.autoPropagationOverwriteConfirmed &&
+            isConfirmed &&
+            !isEmpty
+          ) {
+            continue; // protect already-confirmed repetitions
+          }
+          // Skip no-op updates so untouched rows keep their identity (React.memo)
+          if (other.target === translation && (!propagateConfirm || isConfirmed)) {
+            continue;
+          }
+          propagatedIds.add(other.id);
         }
-        return { ...p, confirmedSegmentIds: nextMap };
-      });
-      if (!wasConfirmed) {
-        saveSegmentToTm(segmentId);
       }
-    },
-    [activeProject.confirmedSegmentIds, updateActiveProject, saveSegmentToTm]
+
+      const updatedSegments =
+        propagatedIds.size > 0
+          ? segments.map((s) =>
+              propagatedIds.has(s.id) ? { ...s, target: translation } : s
+            )
+          : null;
+
+      updateActiveProject((p) => {
+        const nextConfirmed = { ...p.confirmedSegmentIds, [segmentId]: true };
+        if (!updatedSegments) {
+          return { ...p, confirmedSegmentIds: nextConfirmed };
+        }
+        const nextAiMap = { ...(p.aiTranslatedSegmentIds ?? {}) };
+        for (const id of propagatedIds) {
+          delete nextAiMap[id]; // propagated text is a human-confirmed translation
+          if (propagateConfirm) {
+            nextConfirmed[id] = true;
+          } else {
+            delete nextConfirmed[id]; // keep as draft for review
+          }
+        }
+        return {
+          ...applySegmentsToProject(p, updatedSegments),
+          confirmedSegmentIds: nextConfirmed,
+          aiTranslatedSegmentIds: nextAiMap,
+        };
+      });
+
+      saveSegmentToTm(segmentId);
+
+      if (propagatedIds.size > 0) {
+        showToast(
+          `${propagatedIds.size} tekrar eden segmente otomatik uygulandı${
+            propagateConfirm ? ' (onaylandı)' : ' (taslak)'
+          }.`,
+          'info'
+        );
+      }
+    }
   );
 
-  const handleConfirmSegment = useCallback(
-    (segmentId: string) => {
-      updateActiveProject((p) => ({
-        ...p,
-        confirmedSegmentIds: {
-          ...p.confirmedSegmentIds,
-          [segmentId]: true,
-        },
-      }));
-      saveSegmentToTm(segmentId);
-    },
-    [updateActiveProject, saveSegmentToTm]
+  const handleToggleConfirmSegment = useEventCallback((segmentId: string) => {
+    if (activeProject.confirmedSegmentIds[segmentId]) {
+      updateActiveProject((p) => {
+        const nextMap = { ...p.confirmedSegmentIds };
+        delete nextMap[segmentId];
+        return { ...p, confirmedSegmentIds: nextMap };
+      });
+      return;
+    }
+    confirmSegmentWithPropagation(segmentId);
+  });
+
+  const handleConfirmSegment = useEventCallback((segmentId: string) => {
+    confirmSegmentWithPropagation(segmentId);
+  });
+
+  // Segment Lock / Unlock (structured projects: inline on segment; plain text: project map)
+  const handleToggleLockSegment = useEventCallback((segmentId: string) => {
+    const seg = segments.find((s) => s.id === segmentId);
+    if (!seg) return;
+    const nextLocked = !seg.locked;
+
+    updateActiveProject((p) => {
+      if (p.importedFile && Array.isArray(p.structuredSegments)) {
+        return {
+          ...p,
+          structuredSegments: p.structuredSegments.map((s) => {
+            if (s.id !== segmentId) return s;
+            const next: Segment = { ...s };
+            if (nextLocked) next.locked = true;
+            else delete next.locked;
+            return next;
+          }),
+        };
+      }
+      const nextLocks = { ...(p.lockedSegmentIds ?? {}) };
+      if (nextLocked) nextLocks[segmentId] = true;
+      else delete nextLocks[segmentId];
+      return { ...p, lockedSegmentIds: nextLocks };
+    });
+
+    showToast(
+      nextLocked
+        ? `Segment #${seg.index} kilitlendi (salt-okunur).`
+        : `Segment #${seg.index} kilidi açıldı.`,
+      'info'
+    );
+  });
+
+  // Segment Comments / Notes
+  const handleSetSegmentComment = useEventCallback(
+    (segmentId: string, comment: string) => {
+      const seg = segments.find((s) => s.id === segmentId);
+      if (!seg) return;
+      const trimmed = comment.trim();
+
+      updateActiveProject((p) => {
+        if (p.importedFile && Array.isArray(p.structuredSegments)) {
+          return {
+            ...p,
+            structuredSegments: p.structuredSegments.map((s) => {
+              if (s.id !== segmentId) return s;
+              const next: Segment = { ...s };
+              if (trimmed) next.comment = trimmed;
+              else delete next.comment;
+              return next;
+            }),
+          };
+        }
+        const nextComments = { ...(p.segmentComments ?? {}) };
+        if (trimmed) nextComments[segmentId] = trimmed;
+        else delete nextComments[segmentId];
+        return { ...p, segmentComments: nextComments };
+      });
+
+      showToast(
+        trimmed
+          ? `Segment #${seg.index} notu kaydedildi.`
+          : `Segment #${seg.index} notu silindi.`,
+        trimmed ? 'success' : 'info'
+      );
+    }
   );
+
+  // Clear target texts + status of every UNLOCKED segment (sources are preserved)
+  const handleClearTargets = useEventCallback(() => {
+    const clearIds = new Set<string>();
+    let lockedCount = 0;
+    const aiMap = activeProject.aiTranslatedSegmentIds ?? {};
+    for (const s of segments) {
+      if (s.locked) {
+        lockedCount++;
+        continue;
+      }
+      if (
+        s.target.length > 0 ||
+        activeProject.confirmedSegmentIds[s.id] ||
+        aiMap[s.id]
+      ) {
+        clearIds.add(s.id);
+      }
+    }
+
+    if (clearIds.size === 0) {
+      showToast('Temizlenecek hedef metin bulunamadı.', 'info');
+      return;
+    }
+
+    const updatedSegments = segments.map((s) =>
+      clearIds.has(s.id) && s.target.length > 0 ? { ...s, target: '' } : s
+    );
+
+    updateActiveProject((p) => {
+      const nextConfirmed = { ...p.confirmedSegmentIds };
+      const nextAiMap = { ...(p.aiTranslatedSegmentIds ?? {}) };
+      for (const id of clearIds) {
+        delete nextConfirmed[id];
+        delete nextAiMap[id];
+      }
+      return {
+        ...applySegmentsToProject(p, updatedSegments),
+        confirmedSegmentIds: nextConfirmed,
+        aiTranslatedSegmentIds: nextAiMap,
+      };
+    });
+    updateActiveQa(() => EMPTY_QA_STATE);
+
+    showToast(
+      `${clearIds.size} segmentin hedef metni temizlendi${
+        lockedCount > 0 ? ` (${lockedCount} kilitli segment korundu)` : ''
+      }.`
+    );
+  });
 
   const handleDeleteTmEntry = useCallback(
     async (id: number) => {
@@ -1405,6 +1649,14 @@ export default function App() {
     (issue: QaIssue, customFix?: string) => {
       const fixText = customFix ?? issue.suggestedFix;
       if (!fixText) return;
+      const targetSeg = segments.find((s) => s.id === issue.segmentId);
+      if (targetSeg?.locked) {
+        showToast(
+          `Segment #${targetSeg.index} kilitli — düzeltme uygulanmadı. Önce kilidi açın.`,
+          'info'
+        );
+        return;
+      }
 
       const updatedSegments = segments.map((seg) =>
         seg.id === issue.segmentId ? { ...seg, target: fixText } : seg
@@ -1487,6 +1739,7 @@ export default function App() {
       qaEditorSettings,
       updateActiveProject,
       updateActiveQa,
+      showToast,
     ]
   );
 
@@ -1504,6 +1757,8 @@ export default function App() {
       glossaryEntries: SAMPLE_GLOSSARY_ENTRIES,
       confirmedSegmentIds: {},
       aiTranslatedSegmentIds: {},
+      lockedSegmentIds: {},
+      segmentComments: {},
     }));
     updateActiveQa(() => EMPTY_QA_STATE);
     setHighlightedSegmentId(null);
@@ -1520,6 +1775,8 @@ export default function App() {
       targetText: '',
       confirmedSegmentIds: {},
       aiTranslatedSegmentIds: {},
+      lockedSegmentIds: {},
+      segmentComments: {},
     }));
     updateActiveQa(() => EMPTY_QA_STATE);
     setHighlightedSegmentId(null);
@@ -1759,9 +2016,7 @@ export default function App() {
                       }
                       translatingSegmentId={translatingSegmentId}
                       batchProgress={batchProgress}
-                      onPreTranslateSegment={(id) =>
-                        void handlePreTranslateSegment(id)
-                      }
+                      onPreTranslateSegment={handlePreTranslateSegmentStable}
                       onPreTranslateEmptySegments={() =>
                         void handlePreTranslateEmptySegments()
                       }
@@ -1770,6 +2025,10 @@ export default function App() {
                       onConfirmSegment={handleConfirmSegment}
                       onSegmentTargetChange={handleSegmentTargetChange}
                       onBulkUpdateTargets={handleBulkUpdateTargets}
+                      onToggleLockSegment={handleToggleLockSegment}
+                      onSetSegmentComment={handleSetSegmentComment}
+                      onClearTargets={handleClearTargets}
+                      onResetProject={handleClearAll}
                       issues={activeQa.issues}
                       highlightedSegmentId={highlightedSegmentId}
                       highlightToken={highlightToken}
