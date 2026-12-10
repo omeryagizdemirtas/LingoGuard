@@ -33,6 +33,7 @@ import {
   bulkUpsertTmEntries,
   deleteTmEntry,
   getTmCount,
+  isTauriRuntime,
   listAllTmEntries,
   searchTmConcordance,
   searchTmFuzzy,
@@ -68,6 +69,15 @@ import {
   serializeGlossaryToText,
 } from './utils/glossary';
 import { downloadMqmHtmlReport } from './utils/mqmUtils';
+import {
+  deleteDocxBinaryBuffer,
+  deleteProjectFromStorage,
+  loadAllProjectsFromStorage,
+  loadProjectsSyncFallback,
+  saveProjectsOrderToStorage,
+  saveProjectsToLocalStorage,
+  saveProjectToStorage,
+} from './utils/projectStorage';
 import { buildSegments, reconstructTargetText } from './utils/segmenter';
 import {
   exportGlossaryAsCsv,
@@ -82,9 +92,6 @@ const STORAGE_KEYS = {
   model: 'lingoguard_gemini_model',
   aiEnabled: 'lingoguard_gemini_enabled',
   qaEditorSettings: 'lingoguard_qa_editor_settings',
-  legacyGlossary: 'lingoguard_glossary_text',
-  projects: 'lingoguard_projects_v2',
-  activeProjectId: 'lingoguard_active_project_id',
 };
 
 type RightPanelTab = 'qa' | 'tm';
@@ -172,33 +179,6 @@ function loadInitialQaEditorSettings(): QaEditorSettings {
   }
 }
 
-function loadInitialProjects(): {
-  projects: Project[];
-  activeProjectId: string;
-} {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.projects);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Project[];
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const savedActive = localStorage.getItem(STORAGE_KEYS.activeProjectId);
-        const activeProjectId = parsed.some((p) => p.id === savedActive)
-          ? (savedActive as string)
-          : parsed[0].id;
-        return { projects: parsed, activeProjectId };
-      }
-    }
-
-    const legacyGlossary =
-      localStorage.getItem(STORAGE_KEYS.legacyGlossary) ?? '';
-    const initial = createProject('Proje 1', legacyGlossary);
-    return { projects: [initial], activeProjectId: initial.id };
-  } catch {
-    const fallback = createProject('Proje 1');
-    return { projects: [fallback], activeProjectId: fallback.id };
-  }
-}
-
 function getSelectedTextAnywhere(): string {
   const activeEl = document.activeElement;
   if (
@@ -215,11 +195,24 @@ function getSelectedTextAnywhere(): string {
 }
 
 export default function App() {
-  const initialState = useMemo(() => loadInitialProjects(), []);
+  const initialState = useMemo(() => {
+    if (isTauriRuntime()) {
+      const placeholder = createProject('Proje 1');
+      return {
+        projects: [placeholder],
+        activeProjectId: placeholder.id,
+        migratedCount: 0,
+      };
+    }
+    return loadProjectsSyncFallback(createProject);
+  }, []);
   const [projects, setProjects] = useState<Project[]>(initialState.projects);
   const [activeProjectId, setActiveProjectId] = useState<string>(
     initialState.activeProjectId
   );
+  const isProjectsHydratedRef = useRef(!isTauriRuntime());
+  const dirtyProjectIdsRef = useRef<Set<string>>(new Set());
+  const orderDirtyRef = useRef<boolean>(false);
 
   // Navigation & Collapsible Left Sidebar state
   const [activeSection, setActiveSection] = useState<NavSection>('editor');
@@ -300,58 +293,125 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toastState]);
 
-  // Debounced auto-save projects & active project selection to localStorage (with beforeunload flush)
+  // Hydrate projects from Rust/SQLite on Tauri startup (including one-time localStorage migration)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void loadAllProjectsFromStorage(createProject)
+      .then((loaded) => {
+        if (cancelled) return;
+        dirtyProjectIdsRef.current.clear();
+        orderDirtyRef.current = false;
+        setProjects(loaded.projects);
+        setActiveProjectId(loaded.activeProjectId);
+        isProjectsHydratedRef.current = true;
+        if (loaded.migratedCount > 0) {
+          showToast(
+            `${loaded.migratedCount} proje yerel SQLite veritabanına taşındı.`,
+            'info'
+          );
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        isProjectsHydratedRef.current = true;
+        showToast(
+          err instanceof Error
+            ? `Projeler veritabanından yüklenemedi: ${err.message}`
+            : 'Projeler veritabanından yüklenemedi.',
+          'error'
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  // Debounced auto-save: in Tauri saves ONLY dirty project(s) to SQLite; in web saves to localStorage with error toast
   const latestProjectsRef = useRef({ projects, activeProjectId });
   latestProjectsRef.current = { projects, activeProjectId };
 
-  const persistProjectsToStorage = useCallback(
-    (projs: Project[], activeId: string) => {
-      try {
-        localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(projs));
-        localStorage.setItem(STORAGE_KEYS.activeProjectId, activeId);
-      } catch {
+  const flushPendingProjectSaves = useCallback(
+    async (projs: Project[], activeId: string) => {
+      if (!isProjectsHydratedRef.current) return;
+
+      if (isTauriRuntime()) {
+        const dirtyIds = Array.from(dirtyProjectIdsRef.current);
+        const shouldSaveOrder = orderDirtyRef.current;
+        if (dirtyIds.length === 0 && !shouldSaveOrder) return;
+
+        dirtyProjectIdsRef.current.clear();
+        orderDirtyRef.current = false;
+
         try {
-          const trimmed = projs.map((p) =>
-            p.importedFile?.format === 'docx'
-              ? {
-                  ...p,
-                  importedFile: {
-                    ...p.importedFile,
-                    originalPayload: undefined,
-                  },
-                }
-              : p
+          for (const id of dirtyIds) {
+            const idx = projs.findIndex((p) => p.id === id);
+            if (idx !== -1) {
+              await saveProjectToStorage(projs[idx], idx);
+            }
+          }
+          if (shouldSaveOrder) {
+            await saveProjectsOrderToStorage(
+              projs.map((p) => p.id),
+              activeId
+            );
+          }
+        } catch (err) {
+          for (const id of dirtyIds) {
+            dirtyProjectIdsRef.current.add(id);
+          }
+          if (shouldSaveOrder) orderDirtyRef.current = true;
+          showToast(
+            err instanceof Error
+              ? `Proje kaydedilemedi: ${err.message}`
+              : 'Proje veritabanına kaydedilemedi.',
+            'error'
           );
-          localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(trimmed));
-          localStorage.setItem(STORAGE_KEYS.activeProjectId, activeId);
-        } catch {
-          // ignore storage quota errors
         }
+        return;
+      }
+
+      // Browser (web dev) fallback — surface quota/storage errors instead of swallowing them
+      if (dirtyProjectIdsRef.current.size === 0 && !orderDirtyRef.current) {
+        return;
+      }
+      dirtyProjectIdsRef.current.clear();
+      orderDirtyRef.current = false;
+      try {
+        saveProjectsToLocalStorage(projs, activeId);
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Proje yerel depolamaya kaydedilemedi.',
+          'error'
+        );
       }
     },
-    []
+    [showToast]
   );
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      persistProjectsToStorage(projects, activeProjectId);
+      void flushPendingProjectSaves(projects, activeProjectId);
     }, 400);
     return () => clearTimeout(timer);
-  }, [projects, activeProjectId, persistProjectsToStorage]);
+  }, [projects, activeProjectId, flushPendingProjectSaves]);
 
   useEffect(() => {
     const handleBeforeUnload = () => {
-      persistProjectsToStorage(
+      void flushPendingProjectSaves(
         latestProjectsRef.current.projects,
         latestProjectsRef.current.activeProjectId
       );
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [persistProjectsToStorage]);
+  }, [flushPendingProjectSaves]);
 
   const updateActiveProject = useCallback(
     (updater: (proj: Project) => Project) => {
+      dirtyProjectIdsRef.current.add(activeProject.id);
       setProjects((prev) =>
         prev.map((p) =>
           p.id === activeProject.id
@@ -760,6 +820,8 @@ export default function App() {
             importedFile: payload.importedFile,
             structuredSegments: payload.segments,
           };
+          dirtyProjectIdsRef.current.add(newProj.id);
+          orderDirtyRef.current = true;
           setProjects((prev) => [...prev, newProj]);
           setActiveProjectId(newProj.id);
         }
@@ -835,6 +897,7 @@ export default function App() {
 
   // Project Tabs actions
   const handleSelectProject = useCallback((projectId: string) => {
+    orderDirtyRef.current = true;
     setActiveProjectId(projectId);
     setHighlightedSegmentId(null);
   }, []);
@@ -848,6 +911,8 @@ export default function App() {
       sourceLang,
       targetLang
     );
+    dirtyProjectIdsRef.current.add(newProj.id);
+    orderDirtyRef.current = true;
     setProjects((prev) => [...prev, newProj]);
     setActiveProjectId(newProj.id);
     setHighlightedSegmentId(null);
@@ -855,6 +920,7 @@ export default function App() {
 
   const handleRenameProject = useCallback(
     (projectId: string, newName: string) => {
+      dirtyProjectIdsRef.current.add(projectId);
       setProjects((prev) =>
         prev.map((p) =>
           p.id === projectId
@@ -868,9 +934,29 @@ export default function App() {
 
   const handleDeleteProject = useCallback(
     (projectId: string) => {
+      const targetProj = latestProjectsRef.current.projects.find(
+        (p) => p.id === projectId
+      );
+      if (targetProj?.importedFile?.docxAssetKey) {
+        deleteDocxBinaryBuffer(targetProj.importedFile.docxAssetKey);
+      }
+
+      dirtyProjectIdsRef.current.delete(projectId);
+      orderDirtyRef.current = true;
+
+      void deleteProjectFromStorage(projectId).catch((err) => {
+        showToast(
+          err instanceof Error
+            ? `Proje veritabanından silinemedi: ${err.message}`
+            : 'Proje veritabanından silinemedi.',
+          'error'
+        );
+      });
+
       setProjects((prev) => {
         if (prev.length === 1) {
           const fresh = createProject('Proje 1');
+          dirtyProjectIdsRef.current.add(fresh.id);
           setActiveProjectId(fresh.id);
           return [fresh];
         }
@@ -889,7 +975,7 @@ export default function App() {
       });
       setHighlightedSegmentId(null);
     },
-    [activeProjectId]
+    [activeProjectId, showToast]
   );
 
   const handleSaveSettings = useCallback((next: GeminiSettings) => {

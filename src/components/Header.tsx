@@ -120,7 +120,7 @@ export function Header({
               CAT + QA Studio
             </span>
             <span className="rounded border border-slate-700/80 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-              v1.0.0
+              v{__APP_VERSION__}
             </span>
           </div>
         </div>

@@ -1,7 +1,12 @@
 mod export;
+mod projects;
 mod tm;
 
 use export::save_export_file;
+use projects::{
+    delete_project, init_project_tables, load_all_projects, load_project_blob, save_project,
+    save_projects_order,
+};
 use std::sync::Mutex;
 use tauri::Manager;
 use tm::{
@@ -27,6 +32,7 @@ pub fn run() {
                 .map_err(|e| format!("app_data_dir çözümlenemedi: {e}"))?;
             let db_path = app_data_dir.join("lingoguard_tm.db");
             let conn = init_database(&db_path)?;
+            init_project_tables(&conn)?;
             app.manage(TmState(Mutex::new(conn)));
 
             Ok(())
@@ -41,6 +47,11 @@ pub fn run() {
             tm_count,
             tm_delete,
             save_export_file,
+            load_all_projects,
+            save_project,
+            load_project_blob,
+            delete_project,
+            save_projects_order,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");

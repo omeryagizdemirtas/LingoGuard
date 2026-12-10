@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { isTauriRuntime } from '../services/tmService';
 import type {
   ImportedFileFormat,
   ImportedFileInfo,
@@ -11,6 +12,11 @@ import {
   saveExportedFile,
   type SaveFileResult,
 } from './downloadUtils';
+import {
+  getDocxBinaryBuffer,
+  loadProjectBlob,
+  setDocxBinaryBuffer,
+} from './projectStorage';
 
 export interface ImportedProjectPayload {
   projectName: string;
@@ -19,9 +25,6 @@ export interface ImportedProjectPayload {
   sourceText: string;
   targetText: string;
 }
-
-// In-memory store for large DOCX binary archives so huge Word docs never hit localStorage quota
-const docxBinaryMemoryStore = new Map<string, ArrayBuffer>();
 
 const WORD_NS =
   'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
@@ -312,11 +315,15 @@ async function importDocxFile(file: File): Promise<ImportedProjectPayload> {
   const assetKey = `docx-${Date.now()}-${Math.random()
     .toString(36)
     .slice(2, 7)}`;
-  docxBinaryMemoryStore.set(assetKey, buffer);
+  setDocxBinaryBuffer(assetKey, buffer);
 
-  // Persist base64 to localStorage if file is <= 1.2 MB so reloads preserve DOCX export
-  const originalPayload =
-    buffer.byteLength <= 1_200_000 ? arrayBufferToBase64(buffer) : undefined;
+  // Tauri/SQLite persists the full binary buffer into `project_blobs` with no size cap.
+  // Only the browser localStorage fallback needs an inline base64 payload (capped at 1.2 MB).
+  const originalPayload = isTauriRuntime()
+    ? undefined
+    : buffer.byteLength <= 1_200_000
+      ? arrayBufferToBase64(buffer)
+      : undefined;
 
   return {
     projectName: file.name,
@@ -370,9 +377,10 @@ async function exportDocxProject(
   }
 
   let buffer: ArrayBuffer | undefined;
-  if (info.docxAssetKey && docxBinaryMemoryStore.has(info.docxAssetKey)) {
-    buffer = docxBinaryMemoryStore.get(info.docxAssetKey);
-  } else if (info.originalPayload) {
+  if (info.docxAssetKey) {
+    buffer = getDocxBinaryBuffer(info.docxAssetKey);
+  }
+  if (!buffer && info.originalPayload) {
     try {
       buffer = base64ToArrayBuffer(info.originalPayload);
     } catch {
@@ -381,10 +389,21 @@ async function exportDocxProject(
       );
     }
   }
+  if (!buffer && isTauriRuntime()) {
+    const persisted = await loadProjectBlob(project.id);
+    if (persisted) {
+      buffer = persisted;
+      if (info.docxAssetKey) {
+        setDocxBinaryBuffer(info.docxAssetKey, persisted);
+      }
+    }
+  }
 
   if (!buffer) {
     throw new Error(
-      'Orijinal .docx arşivi bellekte bulunamadı (büyük Word dosyaları uygulama yeniden başlatıldığında tekrar içe aktarılmalıdır).'
+      isTauriRuntime()
+        ? 'Orijinal .docx arşivi veritabanında bulunamadı. Lütfen orijinal Word dosyasını yeniden içe aktarın.'
+        : 'Orijinal .docx arşivi bellekte bulunamadı (tarayıcı modunda 1.2 MB üzeri Word dosyaları yeniden açılışta tekrar içe aktarılmalıdır).'
     );
   }
 

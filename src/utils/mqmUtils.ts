@@ -308,7 +308,7 @@ export function buildMqmHtmlReport(
   <div class="sheet">
     <div class="topbar">
       <div>
-        <div class="brand">LingoGuard v1.0.0 • MQM Kalite Kontrol Sertifikası</div>
+        <div class="brand">LingoGuard v${__APP_VERSION__} • MQM Kalite Kontrol Sertifikası</div>
         <h1>${escapeHtml(project.name)}</h1>
         <div class="meta">Dil Çifti: <strong>${escapeHtml(srcLangLabel)} → ${escapeHtml(tgtLangLabel)}</strong> &nbsp;|&nbsp; Tarih: <strong>${escapeHtml(now)}</strong></div>
       </div>
@@ -385,7 +385,7 @@ export function buildMqmHtmlReport(
     </div>
 
     <div class="footer">
-      <span>LingoGuard CAT + QA Studio v1.0.0 ile oluşturuldu</span>
+      <span>LingoGuard CAT + QA Studio v${__APP_VERSION__} ile oluşturuldu</span>
       <span>MQM Ağırlıkları: Kritik = 5, Uyarı = 2, Öneri = 0.5 (≥95 Geçti, 85–94.9 Revizyon, &lt;85 Kaldı)</span>
     </div>
   </div>
