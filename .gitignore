@@ -7,3 +7,5 @@ src-tauri/target/
 .env.*
 *.log
 .DS_Store
+Thumbs.db
+

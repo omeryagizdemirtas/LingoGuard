@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { runDeterministicQa } from '../../engine/deterministicQa';
+import { buildPreTranslatePrompt } from '../../engine/geminiPreTranslate';
+import { buildQaPrompt } from '../../engine/geminiQa';
 import type { GlossaryTerm, Project, Segment, TmEntry } from '../../types/qa';
 import { buildMqmHtmlReport, calculateMqmScore } from '../mqmUtils';
 import { extractTags, maskTagsForNumberCheck } from '../tagUtils';
@@ -300,5 +302,77 @@ describe('TMX, TBX, and MQM standards & __APP_VERSION__', () => {
     const html = buildMqmHtmlReport(project, segments, issues, 'EN', 'TR');
     expect(html).toContain(`LingoGuard v${__APP_VERSION__}`);
     expect(html).toContain('Demo Proje');
+  });
+
+  it('includes segment translator comment in Gemini pre-translate and QA prompts only when non-empty', () => {
+    const baseSeg = makeSegment(1, 'Welcome back.', 'Tekrar hoş geldin.');
+    const emptyCommentSeg: Segment = { ...baseSeg, comment: '   ' };
+    const commentedSeg: Segment = {
+      ...baseSeg,
+      comment: 'Resmi hitap ("hoş geldiniz") kullanılmalı.',
+    };
+
+    const prePromptWithout = buildPreTranslatePrompt({
+      current: baseSeg,
+      prevSeg: null,
+      nextSeg: null,
+      glossaryTerms: [],
+      srcLangLabel: 'İngilizce (EN)',
+      tgtLangLabel: 'Türkçe (TR)',
+    });
+    const prePromptWhitespace = buildPreTranslatePrompt({
+      current: emptyCommentSeg,
+      prevSeg: null,
+      nextSeg: null,
+      glossaryTerms: [],
+      srcLangLabel: 'İngilizce (EN)',
+      tgtLangLabel: 'Türkçe (TR)',
+    });
+    const prePromptWith = buildPreTranslatePrompt({
+      current: commentedSeg,
+      prevSeg: null,
+      nextSeg: null,
+      glossaryTerms: [],
+      srcLangLabel: 'İngilizce (EN)',
+      tgtLangLabel: 'Türkçe (TR)',
+    });
+
+    expect(prePromptWithout).not.toContain('Çevirmen Notu / Bağlam');
+    expect(prePromptWhitespace).toBe(prePromptWithout);
+    expect(prePromptWith).toContain(
+      'Çevirmen Notu / Bağlam: Resmi hitap ("hoş geldiniz") kullanılmalı.'
+    );
+
+    const qaPromptWithout = buildQaPrompt(
+      [baseSeg],
+      '',
+      'EN',
+      'TR',
+      'İngilizce (EN)',
+      'Türkçe (TR)'
+    );
+    const qaPromptWhitespace = buildQaPrompt(
+      [emptyCommentSeg],
+      '',
+      'EN',
+      'TR',
+      'İngilizce (EN)',
+      'Türkçe (TR)'
+    );
+    const qaPromptWith = buildQaPrompt(
+      [commentedSeg],
+      '',
+      'EN',
+      'TR',
+      'İngilizce (EN)',
+      'Türkçe (TR)'
+    );
+
+    expect(qaPromptWithout).not.toContain('Çevirmen Notu / Bağlam');
+    expect(qaPromptWhitespace).toBe(qaPromptWithout);
+    expect(qaPromptWith).toContain('Çevirmen Notu / Bağlam:');
+    expect(qaPromptWith).toContain(
+      '- Segment #1: Resmi hitap ("hoş geldiniz") kullanılmalı.'
+    );
   });
 });

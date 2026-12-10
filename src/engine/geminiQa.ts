@@ -83,7 +83,7 @@ const QA_RESPONSE_SCHEMA = {
   required: ['issues'],
 };
 
-function buildQaPrompt(
+export function buildQaPrompt(
   batch: Segment[],
   glossaryBlock: string,
   sourceLang: LanguageCode,
@@ -101,6 +101,14 @@ function buildQaPrompt(
     2
   );
 
+  const commentedSegments = batch.filter((s) => Boolean(s.comment?.trim()));
+  const notesBlock =
+    commentedSegments.length > 0
+      ? `\nÇevirmen Notu / Bağlam:\n${commentedSegments
+          .map((s) => `- Segment #${s.index}: ${s.comment!.trim()}`)
+          .join('\n')}\n`
+      : '';
+
   return `Sen uzman bir çeviri kalite kontrol (Translation QA) editörüsün.
 Çeviri Yönü: Kaynak Dil = ${srcLangLabel} → Hedef Dil = ${tgtLangLabel}.
 Aşağıdaki ${sourceLang} → ${targetLang} segment çiftlerini yalnızca şu 3 semantik kategoride titizlikle denetle:
@@ -114,7 +122,7 @@ Kurallar:
 - Sayı/tarih veya boş çeviri gibi saf kural hatalarını tekrar raporlamana gerek yok; semantik kaliteye odaklan.
 - Tüm "title" ve "description" alanlarını açık ve profesyonel Türkçe ile yaz.
 - Her hata için "suggestedFix" alanına o segmentin hedef dildeki (${tgtLangLabel}) DÜZELTİLMİŞ TAM HEDEF METNİNİ yaz.
-${glossaryBlock}
+${glossaryBlock}${notesBlock}
 Denetlenecek Segmentler:
 ${segmentsJson}`;
 }
