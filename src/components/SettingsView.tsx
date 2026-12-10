@@ -421,6 +421,48 @@ export function SettingsView({
                     })}
                   </div>
                 </div>
+
+                {/* v1.1.0 Faz 2 — AutoSuggest */}
+                <div className="rounded-xl border border-slate-800 bg-[#0D1322]/80 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <span className="text-xs font-semibold text-slate-200">
+                        Otomatik Tamamlama (AutoSuggest)
+                      </span>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                        Yazarken terimce karşılıklarını, kaynak etiketlerini ve
+                        sayı/bağlantı yer tutucularını imleç altında önerir (
+                        <code>Ctrl+Space</code> ile manuel açılabilir,{' '}
+                        <code>Tab</code> / <code>Enter</code> ile eklenir).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={qaDraft.autoSuggestEnabled}
+                      aria-label="Otomatik Tamamlama (AutoSuggest)"
+                      onClick={() =>
+                        setQaDraft((prev) => ({
+                          ...prev,
+                          autoSuggestEnabled: !prev.autoSuggestEnabled,
+                        }))
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+                        qaDraft.autoSuggestEnabled
+                          ? 'bg-indigo-500'
+                          : 'bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                          qaDraft.autoSuggestEnabled
+                            ? 'translate-x-6'
+                            : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
               </>
             ) : (
               <>

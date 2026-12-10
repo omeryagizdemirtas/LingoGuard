@@ -164,6 +164,8 @@ export interface QaEditorSettings {
   autoPropagation: boolean;
   autoPropagationOverwriteConfirmed: boolean;
   autoPropagationConfirm: boolean;
+  // v1.1.0 Faz 2 — Inline AutoSuggest
+  autoSuggestEnabled: boolean;
 }
 
 export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
@@ -180,6 +182,7 @@ export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
   autoPropagation: true,
   autoPropagationOverwriteConfirmed: false,
   autoPropagationConfirm: false,
+  autoSuggestEnabled: true,
 };
 
 export interface Project {

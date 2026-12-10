@@ -35,11 +35,23 @@ import type {
   SegmentationMode,
 } from '../types/qa';
 import {
+  compileAutoSuggestGlossary,
+  computeAutoSuggestions,
+  type ActiveToken,
+  type AutoSuggestItem,
+  type CompiledAutoSuggestGlossary,
+} from '../utils/autoSuggest';
+import {
+  getTextareaCaretCoords,
+  type CaretViewportCoords,
+} from '../utils/caretCoords';
+import {
   computeSubtitleMetrics,
   findMatchesInText,
   replaceAllOutsideTags,
   replaceRangeInText,
 } from '../utils/tagUtils';
+import { AutoSuggestPopover } from './AutoSuggestPopover';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FindReplaceBar, type FindScope } from './FindReplaceBar';
 import {
@@ -134,6 +146,8 @@ interface SegmentRowProps {
   segment: Segment;
   visibleIdx: number;
   compiledGlossary: CompiledGlossaryHighlighter | null;
+  autoSuggestGlossary: CompiledAutoSuggestGlossary | null;
+  autoSuggestEnabled: boolean;
   issueCounts?: SegmentIssueCounts;
   isHighlighted: boolean;
   isConfirmed: boolean;
@@ -169,6 +183,8 @@ const SegmentRow = memo(function SegmentRow({
   segment,
   visibleIdx,
   compiledGlossary,
+  autoSuggestGlossary,
+  autoSuggestEnabled,
   issueCounts,
   isHighlighted,
   isConfirmed,
@@ -196,9 +212,169 @@ const SegmentRow = memo(function SegmentRow({
   const [commentOpen, setCommentOpen] = useState(false);
   const [commentDraft, setCommentDraft] = useState('');
 
+  // Row-local AutoSuggest state (keeps typing & popover navigation isolated to this row)
+  const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const suggestDismissedRef = useRef(false);
+  const [suggestState, setSuggestState] = useState<{
+    items: AutoSuggestItem[];
+    token: ActiveToken;
+    activeIndex: number;
+    coords: CaretViewportCoords;
+  } | null>(null);
+
   const isLocked = Boolean(segment.locked);
   const comment = segment.comment ?? '';
   const hasComment = comment.trim().length > 0;
+
+  const closeSuggest = useCallback(() => {
+    setSuggestState(null);
+  }, []);
+
+  useEffect(() => {
+    if (isLocked || !autoSuggestEnabled) {
+      setSuggestState(null);
+    }
+  }, [isLocked, autoSuggestEnabled]);
+
+  const runAutoSuggest = (
+    textarea: HTMLTextAreaElement,
+    targetValue: string,
+    caretPos: number,
+    manual: boolean
+  ) => {
+    if (isLocked || !autoSuggestEnabled) {
+      setSuggestState(null);
+      return;
+    }
+    if (!manual && suggestDismissedRef.current) {
+      return;
+    }
+    const { items, token } = computeAutoSuggestions({
+      source: segment.source,
+      target: targetValue,
+      caretPos,
+      glossary: autoSuggestGlossary,
+      manual,
+    });
+    if (items.length === 0) {
+      setSuggestState(null);
+      return;
+    }
+    const coords = getTextareaCaretCoords(textarea, caretPos);
+    setSuggestState({
+      items,
+      token,
+      activeIndex: 0,
+      coords,
+    });
+  };
+
+  const applySuggestion = (item: AutoSuggestItem) => {
+    if (isLocked || !suggestState) return;
+    const { token } = suggestState;
+    const currentVal = segment.target;
+    const safeStart = Math.max(0, Math.min(token.start, currentVal.length));
+    const safeEnd = Math.max(safeStart, Math.min(token.end, currentVal.length));
+    const nextVal =
+      currentVal.slice(0, safeStart) + item.text + currentVal.slice(safeEnd);
+    const nextCaret = safeStart + item.text.length;
+
+    onSegmentTargetChange(segment.id, nextVal);
+    suggestDismissedRef.current = false;
+    setSuggestState(null);
+
+    requestAnimationFrame(() => {
+      const el = localTextareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+        onRecordCursor(segment.id, el);
+      }
+    });
+  };
+
+  const handleTextareaKeyDown = (
+    e: React.KeyboardEvent<HTMLTextAreaElement>
+  ) => {
+    const isCtrlOrMeta = e.ctrlKey || e.metaKey;
+
+    // Manual AutoSuggest trigger: Ctrl+Space (works even with 0 characters)
+    if (
+      !isLocked &&
+      autoSuggestEnabled &&
+      isCtrlOrMeta &&
+      !e.altKey &&
+      !e.shiftKey &&
+      (e.code === 'Space' || e.key === ' ')
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      suggestDismissedRef.current = false;
+      const ta = e.currentTarget;
+      const caretPos = ta.selectionStart ?? ta.value.length;
+      runAutoSuggest(ta, ta.value, caretPos, true);
+      return;
+    }
+
+    if (suggestState && suggestState.items.length > 0) {
+      if (!isCtrlOrMeta && !e.altKey) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSuggestState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeIndex: (prev.activeIndex + 1) % prev.items.length,
+                }
+              : null
+          );
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSuggestState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeIndex:
+                    (prev.activeIndex - 1 + prev.items.length) %
+                    prev.items.length,
+                }
+              : null
+          );
+          return;
+        }
+        if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          const chosen =
+            suggestState.items[suggestState.activeIndex] ??
+            suggestState.items[0];
+          if (chosen) {
+            applySuggestion(chosen);
+          }
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          suggestDismissedRef.current = true;
+          setSuggestState(null);
+          return;
+        }
+      }
+
+      // Close popover on modifier shortcuts (Ctrl+Enter, Ctrl+L, Ctrl+1/2/3, Ctrl+F/H, Alt+T)
+      // and let the existing shortcut proceed untouched
+      if (isCtrlOrMeta || e.altKey) {
+        setSuggestState(null);
+      }
+    }
+
+    onKeyDown(e, segment.id, visibleIdx);
+  };
 
   const openCommentEditor = () => {
     setCommentDraft(comment);
@@ -408,25 +584,52 @@ const SegmentRow = memo(function SegmentRow({
             </span>
           )}
           <textarea
-            ref={(el) => registerTextareaRef(segment.id, el)}
+            ref={(el) => {
+              localTextareaRef.current = el;
+              registerTextareaRef(segment.id, el);
+            }}
             aria-label={`Hedef segment ${segment.index}`}
             aria-readonly={isLocked}
+            aria-autocomplete={autoSuggestEnabled && !isLocked ? 'list' : 'none'}
             readOnly={isLocked}
             value={segment.target}
             onChange={(e) => {
               if (isLocked) return;
-              onSegmentTargetChange(segment.id, e.target.value);
+              const nextVal = e.target.value;
+              const caretPos = e.target.selectionStart ?? nextVal.length;
+              onSegmentTargetChange(segment.id, nextVal);
               onRecordCursor(segment.id, e.target);
+              suggestDismissedRef.current = false;
+              runAutoSuggest(e.target, nextVal, caretPos, false);
             }}
             onFocus={(e) => {
               onSelectSegment(segment.id);
               onRecordCursor(segment.id, e.currentTarget);
             }}
             onSelect={(e) => onRecordCursor(segment.id, e.currentTarget)}
-            onKeyUp={(e) => onRecordCursor(segment.id, e.currentTarget)}
-            onClick={(e) => onRecordCursor(segment.id, e.currentTarget)}
-            onBlur={(e) => onRecordCursor(segment.id, e.currentTarget)}
-            onKeyDown={(e) => onKeyDown(e, segment.id, visibleIdx)}
+            onKeyUp={(e) => {
+              onRecordCursor(segment.id, e.currentTarget);
+              if (
+                suggestState &&
+                (e.key === 'ArrowLeft' ||
+                  e.key === 'ArrowRight' ||
+                  e.key === 'Home' ||
+                  e.key === 'End')
+              ) {
+                setSuggestState(null);
+              }
+            }}
+            onClick={(e) => {
+              onRecordCursor(segment.id, e.currentTarget);
+              if (suggestState) {
+                setSuggestState(null);
+              }
+            }}
+            onBlur={(e) => {
+              onRecordCursor(segment.id, e.currentTarget);
+              setSuggestState(null);
+            }}
+            onKeyDown={handleTextareaKeyDown}
             rows={Math.max(
               2,
               segment.target.split('\n').length,
@@ -453,6 +656,20 @@ const SegmentRow = memo(function SegmentRow({
                       : 'border-slate-700/70 bg-[#0B0F19] text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:ring-indigo-500/20'
             }`}
           />
+          {suggestState && (
+            <AutoSuggestPopover
+              items={suggestState.items}
+              activeIndex={suggestState.activeIndex}
+              coords={suggestState.coords}
+              onSelect={applySuggestion}
+              onHoverIndex={(idx) =>
+                setSuggestState((prev) =>
+                  prev ? { ...prev, activeIndex: idx } : null
+                )
+              }
+              onDismiss={closeSuggest}
+            />
+          )}
         </div>
 
         {/* Status Toggle + Per-Segment AI Pre-Translate Button */}
@@ -749,10 +966,16 @@ export function SideBySideEditor({
   const isSubtitleMode = importedFile?.format === 'srt';
   const maxSubtitleCps = qaEditorSettings?.maxSubtitleCps ?? 20;
   const maxSubtitleLineLength = qaEditorSettings?.maxSubtitleLineLength ?? 42;
+  const autoSuggestEnabled = qaEditorSettings?.autoSuggestEnabled ?? true;
 
   // Precompile glossary regex & lookup maps ONCE per glossary change instead of N times per render
   const compiledGlossary = useMemo(
     () => compileGlossaryHighlighter(glossaryTerms),
+    [glossaryTerms]
+  );
+
+  const autoSuggestGlossary = useMemo(
+    () => compileAutoSuggestGlossary(glossaryTerms),
     [glossaryTerms]
   );
 
@@ -1544,7 +1767,7 @@ export function SideBySideEditor({
           </div>
 
           <span className="hidden font-mono text-[10px] text-slate-500 xl:inline">
-            Alt+T: AI Çevir • Ctrl+L: Kilit • Ctrl+F: Bul • Ctrl+H: Değiştir
+            Alt+T: AI Çevir • Ctrl+Space: Öneri • Ctrl+L: Kilit • Ctrl+F: Bul • Ctrl+H: Değiştir
           </span>
         </div>
       )}
@@ -1649,6 +1872,8 @@ export function SideBySideEditor({
               segment={segment}
               visibleIdx={visibleIdx}
               compiledGlossary={compiledGlossary}
+              autoSuggestGlossary={autoSuggestGlossary}
+              autoSuggestEnabled={autoSuggestEnabled}
               issueCounts={issuesBySegment.get(segment.id)}
               isHighlighted={highlightedSegmentId === segment.id}
               isConfirmed={Boolean(confirmedSegmentIds[segment.id])}
