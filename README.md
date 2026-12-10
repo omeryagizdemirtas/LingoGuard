@@ -1,6 +1,6 @@
 # LingoGuard — CAT + Translation QA Studio (`v1.1.0`)
 
-**LingoGuard**, çevirmenler, yerelleştirme mühendisleri ve dil kalite kontrol (LQA) editörleri için geliştirilmiş; **hibrit (Deterministik Kural Motoru + Google Gemini Semantik AI)** denetim mimarisine, gömülü **Rust/SQLite Çeviri Belleğine (TM)** ve tam **SQLite Proje Kalıcılığına** sahip modern bir masaüstü **Bilgisayar Destekli Çeviri (CAT) & Çeviri Kalite Kontrol (Translation QA)** stüdyosudur. Yapay zeka ile geliştirilmiştir.
+**LingoGuard**, çevirmenler, yerelleştirme mühendisleri ve dil kalite kontrol (LQA) editörleri için geliştirilmiş; **hibrit (Deterministik Kural Motoru + Google Gemini Semantik AI)** denetim mimarisine, gömülü **Rust/SQLite Çeviri Belleğine (TM)** ve tam **SQLite Proje Kalıcılığına** sahip modern bir masaüstü **Bilgisayar Destekli Çeviri (CAT) & Çeviri Kalite Kontrol (Translation QA)** stüdyosudur. Yapay zeka yardımıyla geliştirilmiştir.
 
 > Projeleriniz, ikili `.docx` arşivleriniz ve çeviri belleğiniz yerel diskinizde (`SQLite WAL`) saklanır. İsteğe bağlı yapay zekâ özellikleri yalnızca kendi tanımladığınız Google Gemini API anahtarı ile doğrudan istemciden çalıştırılır.
 
