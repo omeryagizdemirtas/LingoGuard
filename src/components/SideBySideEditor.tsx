@@ -16,8 +16,10 @@ import {
   Layers,
   Loader2,
   Lock,
+  Merge,
   MessageSquare,
   RotateCcw,
+  Scissors,
   Search,
   Sparkles,
   SplitSquareVertical,
@@ -51,6 +53,10 @@ import {
   replaceAllOutsideTags,
   replaceRangeInText,
 } from '../utils/tagUtils';
+import {
+  canMergeWithNext,
+  getSplitSegmentCheck,
+} from '../utils/segmentSplitMerge';
 import { AutoSuggestPopover } from './AutoSuggestPopover';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FindReplaceBar, type FindScope } from './FindReplaceBar';
@@ -59,6 +65,7 @@ import {
   HighlightedSourceText,
   type CompiledGlossaryHighlighter,
 } from './HighlightedSourceText';
+import { SplitSegmentModal } from './SplitSegmentModal';
 
 export type SegmentFilter =
   | 'all'
@@ -101,6 +108,12 @@ interface SideBySideEditorProps {
   onBulkUpdateTargets: (updates: Record<string, string>) => void;
   onToggleLockSegment: (segmentId: string) => void;
   onSetSegmentComment: (segmentId: string, comment: string) => void;
+  onSplitSegment: (
+    segmentId: string,
+    sourceSplitPos: number,
+    targetSplitPos?: number
+  ) => void;
+  onMergeSegmentWithNext: (segmentId: string) => void;
   onClearTargets: () => void;
   onResetProject: () => void;
   issues: QaIssue[];
@@ -158,12 +171,18 @@ interface SegmentRowProps {
   isSubtitleMode: boolean;
   maxSubtitleCps: number;
   maxSubtitleLineLength: number;
+  canSplit: boolean;
+  splitDisabledReason?: string;
+  canMergeNext: boolean;
+  mergeDisabledReason?: string;
   onSelectSegment: (segmentId: string) => void;
   onSegmentTargetChange: (segmentId: string, newTarget: string) => void;
   onToggleConfirmSegment: (segmentId: string) => void;
   onPreTranslateSegment: (segmentId: string) => void;
   onToggleLockSegment: (segmentId: string) => void;
   onSetSegmentComment: (segmentId: string, comment: string) => void;
+  onOpenSplitModal: (segmentId: string) => void;
+  onMergeWithNext: (segmentId: string) => void;
   onInsertTerm: (segmentId: string, targetTerm: string) => void;
   onInsertTag: (segmentId: string, tag: string) => void;
   onKeyDown: (
@@ -195,12 +214,18 @@ const SegmentRow = memo(function SegmentRow({
   isSubtitleMode,
   maxSubtitleCps,
   maxSubtitleLineLength,
+  canSplit,
+  splitDisabledReason,
+  canMergeNext,
+  mergeDisabledReason,
   onSelectSegment,
   onSegmentTargetChange,
   onToggleConfirmSegment,
   onPreTranslateSegment,
   onToggleLockSegment,
   onSetSegmentComment,
+  onOpenSplitModal,
+  onMergeWithNext,
   onInsertTerm,
   onInsertTag,
   onKeyDown,
@@ -797,6 +822,57 @@ const SegmentRow = memo(function SegmentRow({
               )}
             </button>
           </div>
+
+          {/* Compact Split + Merge icon buttons */}
+          <div className="flex items-center gap-1.5">
+            <span
+              className="flex flex-1"
+              title={
+                isBatchRunning
+                  ? 'Toplu ön çeviri çalışırken bölme yapılamaz'
+                  : canSplit
+                    ? 'Segmenti böl (Alt+Shift+S)'
+                    : (splitDisabledReason ?? 'Bu segment bölünemez')
+              }
+            >
+              <button
+                type="button"
+                disabled={!canSplit || isBatchRunning}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSplitModal(segment.id);
+                }}
+                aria-label={`Segment ${segment.index} böl`}
+                className="inline-flex flex-1 items-center justify-center rounded-lg border border-slate-800 bg-slate-900/70 px-2 py-1.5 text-slate-400 transition hover:border-indigo-500/40 hover:bg-indigo-500/15 hover:text-indigo-200 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-slate-800 disabled:hover:bg-slate-900/70 disabled:hover:text-slate-400"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+              </button>
+            </span>
+
+            <span
+              className="flex flex-1"
+              title={
+                isBatchRunning
+                  ? 'Toplu ön çeviri çalışırken birleştirme yapılamaz'
+                  : canMergeNext
+                    ? 'Sonraki segment ile birleştir (Alt+Shift+M)'
+                    : (mergeDisabledReason ?? 'Sonraki segment ile birleştirilemez')
+              }
+            >
+              <button
+                type="button"
+                disabled={!canMergeNext || isBatchRunning}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onMergeWithNext(segment.id);
+                }}
+                aria-label={`Segment ${segment.index} sonrakiyle birleştir`}
+                className="inline-flex flex-1 items-center justify-center rounded-lg border border-slate-800 bg-slate-900/70 px-2 py-1.5 text-slate-400 transition hover:border-cyan-500/40 hover:bg-cyan-500/15 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-slate-800 disabled:hover:bg-slate-900/70 disabled:hover:text-slate-400"
+              >
+                <Merge className="h-3.5 w-3.5" />
+              </button>
+            </span>
+          </div>
         </div>
       </div>
 
@@ -903,6 +979,8 @@ export function SideBySideEditor({
   onBulkUpdateTargets,
   onToggleLockSegment,
   onSetSegmentComment,
+  onSplitSegment,
+  onMergeSegmentWithNext,
   onClearTargets,
   onResetProject,
   issues,
@@ -920,6 +998,11 @@ export function SideBySideEditor({
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [pendingClear, setPendingClear] = useState<ClearAction | null>(null);
   const clearMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Split Segment Modal state
+  const [splittingSegmentId, setSplittingSegmentId] = useState<string | null>(
+    null
+  );
 
   useEffect(() => {
     if (!clearMenuOpen) return;
@@ -1068,6 +1151,104 @@ export function SideBySideEditor({
   const visibleSegmentsRef = useRef<Segment[]>(visibleSegments);
   visibleSegmentsRef.current = visibleSegments;
 
+  const realIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    segments.forEach((s, idx) => map.set(s.id, idx));
+    return map;
+  }, [segments]);
+
+  const splittingSegment = useMemo(
+    () =>
+      splittingSegmentId
+        ? (segments.find((s) => s.id === splittingSegmentId) ?? null)
+        : null,
+    [splittingSegmentId, segments]
+  );
+
+  const splitMergeContextRef = useRef({
+    segments,
+    realIndexById,
+    importedFile,
+    isBatchRunning: Boolean(batchProgress),
+  });
+  splitMergeContextRef.current = {
+    segments,
+    realIndexById,
+    importedFile,
+    isBatchRunning: Boolean(batchProgress),
+  };
+
+  const handleRequestSplitSegment = useCallback(
+    (segmentId: string) => {
+      const ctx = splitMergeContextRef.current;
+      if (ctx.isBatchRunning) return;
+      const idx = ctx.realIndexById.get(segmentId);
+      const seg = idx !== undefined ? ctx.segments[idx] : undefined;
+      const check = getSplitSegmentCheck(seg);
+      if (!check.canSplit) {
+        if (check.reason) onNotify(check.reason);
+        return;
+      }
+      onSelectSegment(segmentId);
+      setSplittingSegmentId(segmentId);
+    },
+    [onNotify, onSelectSegment]
+  );
+
+  const handleConfirmSplitModal = useCallback(
+    (
+      segmentId: string,
+      sourceSplitPos: number,
+      targetSplitPos?: number
+    ) => {
+      setSplittingSegmentId(null);
+      onSplitSegment(segmentId, sourceSplitPos, targetSplitPos);
+      requestAnimationFrame(() => {
+        const ta = textareaRefs.current[segmentId];
+        if (ta) {
+          ta.focus();
+          const len = ta.value.length;
+          ta.setSelectionRange(len, len);
+        }
+      });
+    },
+    [onSplitSegment]
+  );
+
+  const handleRequestMergeWithNext = useCallback(
+    (segmentId: string) => {
+      const ctx = splitMergeContextRef.current;
+      if (ctx.isBatchRunning) return;
+      const realIdx = ctx.realIndexById.get(segmentId);
+      if (realIdx === undefined) return;
+
+      const visibleList = visibleSegmentsRef.current;
+      const visIdx = visibleList.findIndex((s) => s.id === segmentId);
+      const nextVisibleSegmentId =
+        visIdx !== -1 ? (visibleList[visIdx + 1]?.id ?? null) : null;
+
+      const check = canMergeWithNext(ctx.segments, realIdx, {
+        importedFile: ctx.importedFile,
+        nextVisibleSegmentId,
+      });
+      if (!check.canMerge) {
+        if (check.reason) onNotify(check.reason);
+        return;
+      }
+
+      onMergeSegmentWithNext(segmentId);
+      requestAnimationFrame(() => {
+        const ta = textareaRefs.current[segmentId];
+        if (ta && !ta.readOnly) {
+          ta.focus();
+          const len = ta.value.length;
+          ta.setSelectionRange(len, len);
+        }
+      });
+    },
+    [onMergeSegmentWithNext, onNotify]
+  );
+
   // Only auto-reset filter & scroll when a new external highlight is triggered (e.g., QA report click)
   useEffect(() => {
     if (highlightToken === lastHighlightTokenRef.current) return;
@@ -1100,7 +1281,9 @@ export function SideBySideEditor({
     }
   }, [visibleSegments]);
 
-  // Keyboard shortcuts: Ctrl+F (Find), Ctrl+H (Find & Replace)
+  // Keyboard shortcuts: Ctrl+F (Find), Ctrl+H (Find & Replace),
+  // Alt+Shift+S (Split active segment), Alt+Shift+M (Merge active segment with next)
+  // NOTE: Never use Ctrl+Alt on Turkish Q keyboards (acts as AltGr).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
@@ -1113,7 +1296,9 @@ export function SideBySideEditor({
             findInputRef.current?.focus();
             findInputRef.current?.select();
           });
-        } else if (key === 'h') {
+          return;
+        }
+        if (key === 'h') {
           e.preventDefault();
           setFindOpen(true);
           setShowReplace(true);
@@ -1121,12 +1306,39 @@ export function SideBySideEditor({
             findInputRef.current?.focus();
             findInputRef.current?.select();
           });
+          return;
+        }
+      }
+
+      if (
+        highlightedSegmentId &&
+        !splittingSegmentId &&
+        pendingClear === null &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.getModifierState?.('AltGraph')
+      ) {
+        const lowerKey = e.key.toLowerCase();
+        if (e.code === 'KeyS' || lowerKey === 's') {
+          e.preventDefault();
+          handleRequestSplitSegment(highlightedSegmentId);
+        } else if (e.code === 'KeyM' || lowerKey === 'm') {
+          e.preventDefault();
+          handleRequestMergeWithNext(highlightedSegmentId);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [
+    highlightedSegmentId,
+    splittingSegmentId,
+    pendingClear,
+    handleRequestSplitSegment,
+    handleRequestMergeWithNext,
+  ]);
 
   // Compute all matches across segments for Find & Replace
   const flatMatches = useMemo<FlatMatch[]>(() => {
@@ -1433,9 +1645,33 @@ export function SideBySideEditor({
       segmentId: string,
       visibleIdx: number
     ) => {
+      // Alt+Shift+S (Split) & Alt+Shift+M (Merge with next) — Turkish Q / AltGr safe (no Ctrl/Meta)
+      if (
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.nativeEvent.getModifierState?.('AltGraph')
+      ) {
+        const lowerKey = e.key.toLowerCase();
+        if (e.code === 'KeyS' || lowerKey === 's') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleRequestSplitSegment(segmentId);
+          return;
+        }
+        if (e.code === 'KeyM' || lowerKey === 'm') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleRequestMergeWithNext(segmentId);
+          return;
+        }
+      }
+
       // Alt+T -> Context-Aware AI Translate this segment
       if (
         e.altKey &&
+        !e.shiftKey &&
         !e.ctrlKey &&
         !e.metaKey &&
         e.key.toLowerCase() === 't'
@@ -1483,7 +1719,14 @@ export function SideBySideEditor({
         }
       }
     },
-    [onPreTranslateSegment, onConfirmSegment, onSelectSegment, onToggleLockSegment]
+    [
+      onPreTranslateSegment,
+      onConfirmSegment,
+      onSelectSegment,
+      onToggleLockSegment,
+      handleRequestSplitSegment,
+      handleRequestMergeWithNext,
+    ]
   );
 
   const matchSegmentIds = useMemo(
@@ -1767,7 +2010,7 @@ export function SideBySideEditor({
           </div>
 
           <span className="hidden font-mono text-[10px] text-slate-500 xl:inline">
-            Alt+T: AI Çevir • Ctrl+Space: Öneri • Ctrl+L: Kilit • Ctrl+F: Bul • Ctrl+H: Değiştir
+            Alt+T: AI Çevir • Ctrl+Space: Öneri • Ctrl+L: Kilit • Alt+Shift+S/M: Böl/Birleştir • Ctrl+F/H: Bul
           </span>
         </div>
       )}
@@ -1866,44 +2109,68 @@ export function SideBySideEditor({
             <div className="text-center">İşlem</div>
           </div>
 
-          {visibleSegments.map((segment, visibleIdx) => (
-            <SegmentRow
-              key={segment.id}
-              segment={segment}
-              visibleIdx={visibleIdx}
-              compiledGlossary={compiledGlossary}
-              autoSuggestGlossary={autoSuggestGlossary}
-              autoSuggestEnabled={autoSuggestEnabled}
-              issueCounts={issuesBySegment.get(segment.id)}
-              isHighlighted={highlightedSegmentId === segment.id}
-              isConfirmed={Boolean(confirmedSegmentIds[segment.id])}
-              isAiDraft={Boolean(aiTranslatedSegmentIds[segment.id])}
-              isTranslatingThis={translatingSegmentId === segment.id}
-              isBatchRunning={isBatchRunning}
-              hasSearchMatch={
-                findOpen &&
-                findQuery.length > 0 &&
-                matchSegmentIds.has(segment.id)
-              }
-              isSubtitleMode={isSubtitleMode}
-              maxSubtitleCps={maxSubtitleCps}
-              maxSubtitleLineLength={maxSubtitleLineLength}
-              onSelectSegment={onSelectSegment}
-              onSegmentTargetChange={onSegmentTargetChange}
-              onToggleConfirmSegment={onToggleConfirmSegment}
-              onPreTranslateSegment={onPreTranslateSegment}
-              onToggleLockSegment={onToggleLockSegment}
-              onSetSegmentComment={onSetSegmentComment}
-              onInsertTerm={handleInsertGlossaryTerm}
-              onInsertTag={handleInsertTag}
-              onKeyDown={handleSegmentKeyDown}
-              onRecordCursor={recordCursor}
-              registerRowRef={registerRowRef}
-              registerTextareaRef={registerTextareaRef}
-            />
-          ))}
+          {visibleSegments.map((segment, visibleIdx) => {
+            const splitCheck = getSplitSegmentCheck(segment);
+            const realIdx = realIndexById.get(segment.id) ?? -1;
+            const nextVisibleSegmentId =
+              visibleSegments[visibleIdx + 1]?.id ?? null;
+            const mergeCheck = canMergeWithNext(segments, realIdx, {
+              importedFile,
+              nextVisibleSegmentId,
+            });
+
+            return (
+              <SegmentRow
+                key={segment.id}
+                segment={segment}
+                visibleIdx={visibleIdx}
+                compiledGlossary={compiledGlossary}
+                autoSuggestGlossary={autoSuggestGlossary}
+                autoSuggestEnabled={autoSuggestEnabled}
+                issueCounts={issuesBySegment.get(segment.id)}
+                isHighlighted={highlightedSegmentId === segment.id}
+                isConfirmed={Boolean(confirmedSegmentIds[segment.id])}
+                isAiDraft={Boolean(aiTranslatedSegmentIds[segment.id])}
+                isTranslatingThis={translatingSegmentId === segment.id}
+                isBatchRunning={isBatchRunning}
+                hasSearchMatch={
+                  findOpen &&
+                  findQuery.length > 0 &&
+                  matchSegmentIds.has(segment.id)
+                }
+                isSubtitleMode={isSubtitleMode}
+                maxSubtitleCps={maxSubtitleCps}
+                maxSubtitleLineLength={maxSubtitleLineLength}
+                canSplit={splitCheck.canSplit}
+                splitDisabledReason={splitCheck.reason}
+                canMergeNext={mergeCheck.canMerge}
+                mergeDisabledReason={mergeCheck.reason}
+                onSelectSegment={onSelectSegment}
+                onSegmentTargetChange={onSegmentTargetChange}
+                onToggleConfirmSegment={onToggleConfirmSegment}
+                onPreTranslateSegment={onPreTranslateSegment}
+                onToggleLockSegment={onToggleLockSegment}
+                onSetSegmentComment={onSetSegmentComment}
+                onOpenSplitModal={handleRequestSplitSegment}
+                onMergeWithNext={handleRequestMergeWithNext}
+                onInsertTerm={handleInsertGlossaryTerm}
+                onInsertTag={handleInsertTag}
+                onKeyDown={handleSegmentKeyDown}
+                onRecordCursor={recordCursor}
+                registerRowRef={registerRowRef}
+                registerTextareaRef={registerTextareaRef}
+              />
+            );
+          })}
         </div>
       )}
+
+      {/* Split Segment Modal */}
+      <SplitSegmentModal
+        segment={splittingSegment}
+        onConfirmSplit={handleConfirmSplitModal}
+        onCancel={() => setSplittingSegmentId(null)}
+      />
 
       {/* Destructive action confirmation (dark-theme modal instead of window.confirm) */}
       <ConfirmDialog

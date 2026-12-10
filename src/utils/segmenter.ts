@@ -225,6 +225,24 @@ export function buildSegments(
 }
 
 /**
+ * Reconstructs the source text string from segments while preserving lineGroup structure.
+ */
+export function reconstructSourceText(segments: Segment[]): string {
+  if (segments.length === 0) return '';
+
+  const maxGroup = Math.max(...segments.map((s) => s.lineGroup));
+  const grouped: string[][] = Array.from({ length: maxGroup + 1 }, () => []);
+
+  for (const seg of segments) {
+    grouped[seg.lineGroup].push(seg.source.trim());
+  }
+
+  return grouped
+    .map((parts) => parts.filter((p) => p.length > 0).join(' '))
+    .join('\n');
+}
+
+/**
  * Reconstructs the target text string from segments while preserving lineGroup structure.
  */
 export function reconstructTargetText(segments: Segment[]): string {

@@ -93,6 +93,39 @@ function getFirstChildByLocalName(
   return getElementsByLocalName(parent, localName)[0];
 }
 
+function getEffectiveSegmentText(seg: Segment): string {
+  return seg.target.trim().length > 0 ? seg.target : seg.source;
+}
+
+function smartAppendExportPart(
+  acc: string,
+  nextPart: string,
+  sep: ' ' | '\n'
+): string {
+  if (!acc.trim()) return nextPart;
+  if (!nextPart.trim()) return acc;
+  if (sep === '\n' || /\r?\n[ \t]*$/.test(acc) || /^[ \t]*\r?\n/.test(nextPart)) {
+    return `${acc.trimEnd()}\n${nextPart.trimStart()}`;
+  }
+  return `${acc.trimEnd()} ${nextPart.trimStart()}`;
+}
+
+function combineGroupSegmentTexts(
+  group: Segment[],
+  defaultSep: ' ' | '\n' = ' '
+): string {
+  if (group.length === 0) return '';
+  if (group.length === 1) return getEffectiveSegmentText(group[0]);
+
+  let combined = getEffectiveSegmentText(group[0]);
+  for (let i = 1; i < group.length; i++) {
+    const seg = group[i];
+    const sep = seg.meta?.joinWithPrev ?? defaultSep;
+    combined = smartAppendExportPart(combined, getEffectiveSegmentText(seg), sep);
+  }
+  return combined;
+}
+
 /* ==========================================================================
    1. DOCX (Microsoft Word) — Import & Style-Preserving Round-Trip Export
    ========================================================================== */
@@ -429,13 +462,39 @@ async function exportDocxProject(
   const serializer = new XMLSerializer();
   const paragraphs = Array.from(doc.getElementsByTagNameNS(WORD_NS, 'p'));
 
+  // Group split sub-segments belonging to the same original DOCX paragraph
+  // and collect paragraphs absorbed via cross-paragraph merges.
+  const groupedByParagraph = new Map<number, Segment[]>();
+  const consumedParagraphIndices = new Set<number>();
+
   for (const seg of segments) {
     const pIdx = seg.meta?.paragraphIndex;
-    if (pIdx === undefined || !paragraphs[pIdx]) continue;
+    if (pIdx !== undefined && paragraphs[pIdx]) {
+      const list = groupedByParagraph.get(pIdx);
+      if (list) {
+        list.push(seg);
+      } else {
+        groupedByParagraph.set(pIdx, [seg]);
+      }
+    }
+    if (Array.isArray(seg.meta?.consumedParagraphIndices)) {
+      for (const cIdx of seg.meta.consumedParagraphIndices) {
+        consumedParagraphIndices.add(cIdx);
+      }
+    }
+  }
 
+  for (const [pIdx, group] of groupedByParagraph.entries()) {
     const pEl = paragraphs[pIdx];
-    const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
-    const docxTags = seg.meta?.docxTags;
+    if (!pEl) continue;
+
+    const finalText = combineGroupSegmentTexts(group, ' ');
+    let mergedDocxTags: Record<string, string> | undefined;
+    for (const seg of group) {
+      if (seg.meta?.docxTags) {
+        mergedDocxTags = { ...(mergedDocxTags ?? {}), ...seg.meta.docxTags };
+      }
+    }
 
     const existingRuns = collectParagraphTextRuns(pEl);
     if (existingRuns.length === 0) continue;
@@ -451,7 +510,7 @@ async function exportDocxProject(
     // Remove old text runs & inline containers while preserving <w:pPr>, bookmarks, and graphic runs
     removeParagraphTextNodes(pEl);
 
-    if (!docxTags || Object.keys(docxTags).length === 0) {
+    if (!mergedDocxTags || Object.keys(mergedDocxTags).length === 0) {
       const cleanText = finalText.replace(/\[\/?\d+\]/g, '');
       pEl.appendChild(buildDocxRun(doc, cleanText, baseRPrXml));
     } else {
@@ -465,7 +524,7 @@ async function exportDocxProject(
         }
         const tagId = m[1];
         const innerText = m[2];
-        const rPrXml = docxTags[tagId] ?? baseRPrXml;
+        const rPrXml = mergedDocxTags[tagId] ?? baseRPrXml;
         pEl.appendChild(buildDocxRun(doc, innerText, rPrXml));
         lastIdx = start + m[0].length;
       }
@@ -473,6 +532,40 @@ async function exportDocxProject(
         const tail = finalText.slice(lastIdx).replace(/\[\/?\d+\]/g, '');
         pEl.appendChild(buildDocxRun(doc, tail, baseRPrXml));
       }
+    }
+  }
+
+  // Cleanly remove or clear paragraphs consumed by consecutive DOCX paragraph merges.
+  // Preserves OOXML validity (never removes a paragraph holding <w:sectPr>, graphics,
+  // or the sole <w:p> inside a <w:tc> table cell).
+  for (const cIdx of consumedParagraphIndices) {
+    if (groupedByParagraph.has(cIdx)) continue;
+    const consumedPEl = paragraphs[cIdx];
+    if (!consumedPEl) continue;
+
+    const hasSectPr =
+      consumedPEl.getElementsByTagNameNS(WORD_NS, 'sectPr').length > 0;
+    const hasGraphicRuns = Array.from(
+      consumedPEl.getElementsByTagNameNS(WORD_NS, 'r')
+    ).some(runHasGraphicOnly);
+    const parentEl = consumedPEl.parentElement;
+    const isSoleParagraphInTableCell =
+      parentEl?.localName === 'tc' &&
+      Array.from(parentEl.childNodes).filter(
+        (n) =>
+          n.nodeType === Node.ELEMENT_NODE &&
+          (n as Element).localName === 'p'
+      ).length <= 1;
+
+    if (
+      !hasSectPr &&
+      !hasGraphicRuns &&
+      !isSoleParagraphInTableCell &&
+      consumedPEl.parentNode
+    ) {
+      consumedPEl.parentNode.removeChild(consumedPEl);
+    } else {
+      removeParagraphTextNodes(consumedPEl);
     }
   }
 
@@ -499,7 +592,7 @@ const SRT_TIMECODE_RE = /^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/;
 const SRT_TIMELINE_RE =
   /^(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})(?:\s+.*)?$/;
 
-function parseSrtTimeToMs(timeStr: string): number | null {
+export function parseSrtTimeToMs(timeStr: string): number | null {
   const m = timeStr.trim().match(SRT_TIMECODE_RE);
   if (!m) return null;
   const hh = Number(m[1]);
@@ -508,6 +601,17 @@ function parseSrtTimeToMs(timeStr: string): number | null {
   if (mm > 59 || ss > 59) return null;
   const ms = Number(m[4].padEnd(3, '0'));
   return ((hh * 60 + mm) * 60 + ss) * 1000 + ms;
+}
+
+export function computeSrtDurationSec(
+  startTime?: string,
+  endTime?: string
+): number | undefined {
+  if (!startTime || !endTime) return undefined;
+  const startMs = parseSrtTimeToMs(startTime);
+  const endMs = parseSrtTimeToMs(endTime);
+  if (startMs === null || endMs === null) return undefined;
+  return Number(Math.max(0.1, (endMs - startMs) / 1000).toFixed(2));
 }
 
 function splitSrtIntoCueBlocks(raw: string): string[] {
@@ -642,11 +746,29 @@ async function exportSrtProject(
     throw new Error('Bu proje .srt olarak içe aktarılmamış.');
   }
 
-  const blocks = segments.map((seg, idx) => {
-    const num = seg.meta?.srtIndex ?? idx + 1;
-    const start = seg.meta?.startTime ?? '00:00:00,000';
-    const end = seg.meta?.endTime ?? '00:00:02,000';
-    const text = seg.target.trim().length > 0 ? seg.target.trim() : seg.source;
+  // Recombine sub-segments split from the same SRT cue while keeping merged cues sequential (1..N)
+  const cueGroups: Segment[][] = [];
+  const groupIndexById = new Map<string, number>();
+
+  for (const seg of segments) {
+    const groupId = seg.meta?.exportGroupId;
+    if (groupId && groupIndexById.has(groupId)) {
+      cueGroups[groupIndexById.get(groupId)!].push(seg);
+    } else {
+      if (groupId) {
+        groupIndexById.set(groupId, cueGroups.length);
+      }
+      cueGroups.push([seg]);
+    }
+  }
+
+  const blocks = cueGroups.map((group, idx) => {
+    const num = idx + 1;
+    const first = group[0];
+    const last = group[group.length - 1];
+    const start = first.meta?.startTime ?? '00:00:00,000';
+    const end = last.meta?.endTime ?? first.meta?.endTime ?? '00:00:02,000';
+    const text = combineGroupSegmentTexts(group, ' ').trim();
     return `${num}\r\n${start} --> ${end}\r\n${text}`;
   });
 
@@ -802,12 +924,32 @@ async function exportJsonProject(
     throw new Error('Orijinal JSON şablonu ayrıştırılamadı.');
   }
 
+  // Group split sub-segments targeting the same JSON key/path so they recombine cleanly
+  const jsonGroups = new Map<string, Segment[]>();
   for (const seg of segments) {
-    const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
-    if (Array.isArray(seg.meta?.jsonPath) && seg.meta.jsonPath.length > 0) {
-      setAtJsonPathParts(clone, seg.meta.jsonPath, finalText);
-    } else if (seg.meta?.keyPath) {
-      setAtLegacyKeyPath(clone, seg.meta.keyPath, finalText);
+    const hasJsonPath =
+      Array.isArray(seg.meta?.jsonPath) && seg.meta.jsonPath.length > 0;
+    const slotKey = hasJsonPath
+      ? `jp:${JSON.stringify(seg.meta!.jsonPath)}`
+      : seg.meta?.keyPath
+        ? `kp:${seg.meta.keyPath}`
+        : null;
+    if (!slotKey) continue;
+    const list = jsonGroups.get(slotKey);
+    if (list) {
+      list.push(seg);
+    } else {
+      jsonGroups.set(slotKey, [seg]);
+    }
+  }
+
+  for (const group of jsonGroups.values()) {
+    const first = group[0];
+    const finalText = combineGroupSegmentTexts(group, ' ');
+    if (Array.isArray(first.meta?.jsonPath) && first.meta.jsonPath.length > 0) {
+      setAtJsonPathParts(clone, first.meta.jsonPath, finalText);
+    } else if (first.meta?.keyPath) {
+      setAtLegacyKeyPath(clone, first.meta.keyPath, finalText);
     }
   }
 
@@ -959,6 +1101,7 @@ async function exportXliffProject(
       }
     });
 
+    const groupsByTu = new Map<Element, Segment[]>();
     for (const seg of segments) {
       const orderIdx = seg.meta?.xliffOrderIndex;
       const tu =
@@ -968,8 +1111,13 @@ async function exportXliffProject(
             ? byIdFallback.get(seg.meta.unitId)
             : undefined;
       if (!tu) continue;
+      const list = groupsByTu.get(tu);
+      if (list) list.push(seg);
+      else groupsByTu.set(tu, [seg]);
+    }
 
-      const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
+    for (const [tu, group] of groupsByTu.entries()) {
+      const finalText = combineGroupSegmentTexts(group, ' ');
       const existingTarget = getFirstChildByLocalName(tu, 'target');
       if (existingTarget) {
         existingTarget.textContent = finalText;
@@ -985,6 +1133,7 @@ async function exportXliffProject(
     }
   } else {
     const xliffSegments = getElementsByLocalName(doc, 'segment');
+    const groupsBySegEl = new Map<Element, Segment[]>();
     for (const seg of segments) {
       const orderIdx = seg.meta?.xliffOrderIndex;
       const segEl =
@@ -996,8 +1145,13 @@ async function exportXliffProject(
               return seg.meta?.unitId === `${parentId}:${idx}`;
             });
       if (!segEl) continue;
+      const list = groupsBySegEl.get(segEl);
+      if (list) list.push(seg);
+      else groupsBySegEl.set(segEl, [seg]);
+    }
 
-      const finalText = seg.target.trim().length > 0 ? seg.target : seg.source;
+    for (const [segEl, group] of groupsBySegEl.entries()) {
+      const finalText = combineGroupSegmentTexts(group, ' ');
       const existingTarget = getFirstChildByLocalName(segEl, 'target');
       if (existingTarget) {
         existingTarget.textContent = finalText;
