@@ -5,6 +5,7 @@ import {
   Database,
   Info,
   ShieldAlert,
+  Undo2,
   Upload,
 } from 'lucide-react';
 import { AnalysisView } from './components/AnalysisView';
@@ -33,6 +34,7 @@ import {
   bulkUpsertTmEntries,
   deleteTmEntry,
   getTmCount,
+  isTauriRuntime,
   listAllTmEntries,
   searchTmConcordance,
   searchTmFuzzy,
@@ -68,7 +70,25 @@ import {
   serializeGlossaryToText,
 } from './utils/glossary';
 import { downloadMqmHtmlReport } from './utils/mqmUtils';
-import { buildSegments, reconstructTargetText } from './utils/segmenter';
+import {
+  deleteDocxBinaryBuffer,
+  deleteProjectFromStorage,
+  loadAllProjectsFromStorage,
+  loadProjectsSyncFallback,
+  saveProjectsOrderToStorage,
+  saveProjectsToLocalStorage,
+  saveProjectToStorage,
+} from './utils/projectStorage';
+import {
+  buildSegments,
+  reconstructSourceText,
+  reconstructTargetText,
+} from './utils/segmenter';
+import {
+  commitSplitOrMergeToProject,
+  mergeSegments,
+  splitSegmentAt,
+} from './utils/segmentSplitMerge';
 import {
   exportGlossaryAsCsv,
   exportGlossaryAsTbx,
@@ -82,9 +102,6 @@ const STORAGE_KEYS = {
   model: 'lingoguard_gemini_model',
   aiEnabled: 'lingoguard_gemini_enabled',
   qaEditorSettings: 'lingoguard_qa_editor_settings',
-  legacyGlossary: 'lingoguard_glossary_text',
-  projects: 'lingoguard_projects_v2',
-  activeProjectId: 'lingoguard_active_project_id',
 };
 
 type RightPanelTab = 'qa' | 'tm';
@@ -110,7 +127,16 @@ function applySegmentsToProject(p: Project, updated: Segment[]): Project {
     return {
       ...p,
       structuredSegments: updated,
+      sourceText: updated.map((s) => s.source).join('\n'),
       targetText: updated.map((s) => s.target).join('\n'),
+    };
+  }
+  if (Array.isArray(p.structuredSegments)) {
+    return {
+      ...p,
+      structuredSegments: updated,
+      sourceText: reconstructSourceText(updated),
+      targetText: reconstructTargetText(updated),
     };
   }
   return { ...p, targetText: reconstructTargetText(updated) };
@@ -172,33 +198,6 @@ function loadInitialQaEditorSettings(): QaEditorSettings {
   }
 }
 
-function loadInitialProjects(): {
-  projects: Project[];
-  activeProjectId: string;
-} {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.projects);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Project[];
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const savedActive = localStorage.getItem(STORAGE_KEYS.activeProjectId);
-        const activeProjectId = parsed.some((p) => p.id === savedActive)
-          ? (savedActive as string)
-          : parsed[0].id;
-        return { projects: parsed, activeProjectId };
-      }
-    }
-
-    const legacyGlossary =
-      localStorage.getItem(STORAGE_KEYS.legacyGlossary) ?? '';
-    const initial = createProject('Proje 1', legacyGlossary);
-    return { projects: [initial], activeProjectId: initial.id };
-  } catch {
-    const fallback = createProject('Proje 1');
-    return { projects: [fallback], activeProjectId: fallback.id };
-  }
-}
-
 function getSelectedTextAnywhere(): string {
   const activeEl = document.activeElement;
   if (
@@ -215,11 +214,24 @@ function getSelectedTextAnywhere(): string {
 }
 
 export default function App() {
-  const initialState = useMemo(() => loadInitialProjects(), []);
+  const initialState = useMemo(() => {
+    if (isTauriRuntime()) {
+      const placeholder = createProject('Proje 1');
+      return {
+        projects: [placeholder],
+        activeProjectId: placeholder.id,
+        migratedCount: 0,
+      };
+    }
+    return loadProjectsSyncFallback(createProject);
+  }, []);
   const [projects, setProjects] = useState<Project[]>(initialState.projects);
   const [activeProjectId, setActiveProjectId] = useState<string>(
     initialState.activeProjectId
   );
+  const isProjectsHydratedRef = useRef(!isTauriRuntime());
+  const dirtyProjectIdsRef = useRef<Set<string>>(new Set());
+  const orderDirtyRef = useRef<boolean>(false);
 
   // Navigation & Collapsible Left Sidebar state
   const [activeSection, setActiveSection] = useState<NavSection>('editor');
@@ -255,7 +267,16 @@ export default function App() {
   const [toastState, setToastState] = useState<{
     message: string;
     variant: 'success' | 'error' | 'info';
+    action?: {
+      label: string;
+      onClick: () => void;
+    };
   } | null>(null);
+
+  // Per-project Undo history for Split & Merge structural operations
+  const undoSnapshotsRef = useRef<
+    Record<string, Array<{ project: Project; qa: ProjectQaState }>>
+  >({});
 
   // Drag & Drop + File Picker state
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -287,71 +308,146 @@ export default function App() {
   );
 
   const showToast = useCallback(
-    (msg: string, variant: 'success' | 'error' | 'info' = 'success') => {
-      setToastState({ message: msg, variant });
+    (
+      msg: string,
+      variant: 'success' | 'error' | 'info' = 'success',
+      action?: { label: string; onClick: () => void }
+    ) => {
+      setToastState({ message: msg, variant, action });
     },
     []
   );
 
   useEffect(() => {
     if (!toastState) return;
-    const duration = toastState.variant === 'error' ? 4500 : 2800;
+    const duration = toastState.action
+      ? 6000
+      : toastState.variant === 'error'
+        ? 4500
+        : 2800;
     const timer = setTimeout(() => setToastState(null), duration);
     return () => clearTimeout(timer);
   }, [toastState]);
 
-  // Debounced auto-save projects & active project selection to localStorage (with beforeunload flush)
+  // Hydrate projects from Rust/SQLite on Tauri startup (including one-time localStorage migration)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void loadAllProjectsFromStorage(createProject)
+      .then((loaded) => {
+        if (cancelled) return;
+        dirtyProjectIdsRef.current.clear();
+        orderDirtyRef.current = false;
+        setProjects(loaded.projects);
+        setActiveProjectId(loaded.activeProjectId);
+        isProjectsHydratedRef.current = true;
+        if (loaded.migratedCount > 0) {
+          showToast(
+            `${loaded.migratedCount} proje yerel SQLite veritabanına taşındı.`,
+            'info'
+          );
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        isProjectsHydratedRef.current = true;
+        showToast(
+          err instanceof Error
+            ? `Projeler veritabanından yüklenemedi: ${err.message}`
+            : 'Projeler veritabanından yüklenemedi.',
+          'error'
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  // Debounced auto-save: in Tauri saves ONLY dirty project(s) to SQLite; in web saves to localStorage with error toast
   const latestProjectsRef = useRef({ projects, activeProjectId });
   latestProjectsRef.current = { projects, activeProjectId };
 
-  const persistProjectsToStorage = useCallback(
-    (projs: Project[], activeId: string) => {
-      try {
-        localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(projs));
-        localStorage.setItem(STORAGE_KEYS.activeProjectId, activeId);
-      } catch {
+  const flushPendingProjectSaves = useCallback(
+    async (projs: Project[], activeId: string) => {
+      if (!isProjectsHydratedRef.current) return;
+
+      if (isTauriRuntime()) {
+        const dirtyIds = Array.from(dirtyProjectIdsRef.current);
+        const shouldSaveOrder = orderDirtyRef.current;
+        if (dirtyIds.length === 0 && !shouldSaveOrder) return;
+
+        dirtyProjectIdsRef.current.clear();
+        orderDirtyRef.current = false;
+
         try {
-          const trimmed = projs.map((p) =>
-            p.importedFile?.format === 'docx'
-              ? {
-                  ...p,
-                  importedFile: {
-                    ...p.importedFile,
-                    originalPayload: undefined,
-                  },
-                }
-              : p
+          for (const id of dirtyIds) {
+            const idx = projs.findIndex((p) => p.id === id);
+            if (idx !== -1) {
+              await saveProjectToStorage(projs[idx], idx);
+            }
+          }
+          if (shouldSaveOrder) {
+            await saveProjectsOrderToStorage(
+              projs.map((p) => p.id),
+              activeId
+            );
+          }
+        } catch (err) {
+          for (const id of dirtyIds) {
+            dirtyProjectIdsRef.current.add(id);
+          }
+          if (shouldSaveOrder) orderDirtyRef.current = true;
+          showToast(
+            err instanceof Error
+              ? `Proje kaydedilemedi: ${err.message}`
+              : 'Proje veritabanına kaydedilemedi.',
+            'error'
           );
-          localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(trimmed));
-          localStorage.setItem(STORAGE_KEYS.activeProjectId, activeId);
-        } catch {
-          // ignore storage quota errors
         }
+        return;
+      }
+
+      // Browser (web dev) fallback — surface quota/storage errors instead of swallowing them
+      if (dirtyProjectIdsRef.current.size === 0 && !orderDirtyRef.current) {
+        return;
+      }
+      dirtyProjectIdsRef.current.clear();
+      orderDirtyRef.current = false;
+      try {
+        saveProjectsToLocalStorage(projs, activeId);
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Proje yerel depolamaya kaydedilemedi.',
+          'error'
+        );
       }
     },
-    []
+    [showToast]
   );
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      persistProjectsToStorage(projects, activeProjectId);
+      void flushPendingProjectSaves(projects, activeProjectId);
     }, 400);
     return () => clearTimeout(timer);
-  }, [projects, activeProjectId, persistProjectsToStorage]);
+  }, [projects, activeProjectId, flushPendingProjectSaves]);
 
   useEffect(() => {
     const handleBeforeUnload = () => {
-      persistProjectsToStorage(
+      void flushPendingProjectSaves(
         latestProjectsRef.current.projects,
         latestProjectsRef.current.activeProjectId
       );
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [persistProjectsToStorage]);
+  }, [flushPendingProjectSaves]);
 
   const updateActiveProject = useCallback(
     (updater: (proj: Project) => Project) => {
+      dirtyProjectIdsRef.current.add(activeProject.id);
       setProjects((prev) =>
         prev.map((p) =>
           p.id === activeProject.id
@@ -378,10 +474,7 @@ export default function App() {
   const derivedSegmentCacheRef = useRef<Map<string, Segment>>(new Map());
 
   const segments = useMemo(() => {
-    if (
-      activeProject.importedFile &&
-      Array.isArray(activeProject.structuredSegments)
-    ) {
+    if (Array.isArray(activeProject.structuredSegments)) {
       return activeProject.structuredSegments;
     }
     const built = buildSegments(
@@ -760,6 +853,8 @@ export default function App() {
             importedFile: payload.importedFile,
             structuredSegments: payload.segments,
           };
+          dirtyProjectIdsRef.current.add(newProj.id);
+          orderDirtyRef.current = true;
           setProjects((prev) => [...prev, newProj]);
           setActiveProjectId(newProj.id);
         }
@@ -835,6 +930,7 @@ export default function App() {
 
   // Project Tabs actions
   const handleSelectProject = useCallback((projectId: string) => {
+    orderDirtyRef.current = true;
     setActiveProjectId(projectId);
     setHighlightedSegmentId(null);
   }, []);
@@ -848,6 +944,8 @@ export default function App() {
       sourceLang,
       targetLang
     );
+    dirtyProjectIdsRef.current.add(newProj.id);
+    orderDirtyRef.current = true;
     setProjects((prev) => [...prev, newProj]);
     setActiveProjectId(newProj.id);
     setHighlightedSegmentId(null);
@@ -855,6 +953,7 @@ export default function App() {
 
   const handleRenameProject = useCallback(
     (projectId: string, newName: string) => {
+      dirtyProjectIdsRef.current.add(projectId);
       setProjects((prev) =>
         prev.map((p) =>
           p.id === projectId
@@ -868,9 +967,29 @@ export default function App() {
 
   const handleDeleteProject = useCallback(
     (projectId: string) => {
+      const targetProj = latestProjectsRef.current.projects.find(
+        (p) => p.id === projectId
+      );
+      if (targetProj?.importedFile?.docxAssetKey) {
+        deleteDocxBinaryBuffer(targetProj.importedFile.docxAssetKey);
+      }
+
+      dirtyProjectIdsRef.current.delete(projectId);
+      orderDirtyRef.current = true;
+
+      void deleteProjectFromStorage(projectId).catch((err) => {
+        showToast(
+          err instanceof Error
+            ? `Proje veritabanından silinemedi: ${err.message}`
+            : 'Proje veritabanından silinemedi.',
+          'error'
+        );
+      });
+
       setProjects((prev) => {
         if (prev.length === 1) {
           const fresh = createProject('Proje 1');
+          dirtyProjectIdsRef.current.add(fresh.id);
           setActiveProjectId(fresh.id);
           return [fresh];
         }
@@ -889,7 +1008,7 @@ export default function App() {
       });
       setHighlightedSegmentId(null);
     },
-    [activeProjectId]
+    [activeProjectId, showToast]
   );
 
   const handleSaveSettings = useCallback((next: GeminiSettings) => {
@@ -1032,18 +1151,8 @@ export default function App() {
           ...(p.aiTranslatedSegmentIds ?? {}),
           [segmentId]: true,
         };
-        if (p.importedFile) {
-          return {
-            ...p,
-            structuredSegments: updatedSegments,
-            targetText: updatedSegments.map((s) => s.target).join('\n'),
-            confirmedSegmentIds: nextConfirmed,
-            aiTranslatedSegmentIds: nextAiMap,
-          };
-        }
         return {
-          ...p,
-          targetText: reconstructTargetText(updatedSegments),
+          ...applySegmentsToProject(p, updatedSegments),
           confirmedSegmentIds: nextConfirmed,
           aiTranslatedSegmentIds: nextAiMap,
         };
@@ -1451,9 +1560,14 @@ export default function App() {
     const nextLocked = !seg.locked;
 
     updateActiveProject((p) => {
-      if (p.importedFile && Array.isArray(p.structuredSegments)) {
+      const nextLocks = { ...(p.lockedSegmentIds ?? {}) };
+      if (nextLocked) nextLocks[segmentId] = true;
+      else delete nextLocks[segmentId];
+
+      if (Array.isArray(p.structuredSegments)) {
         return {
           ...p,
+          ...(!p.importedFile ? { lockedSegmentIds: nextLocks } : {}),
           structuredSegments: p.structuredSegments.map((s) => {
             if (s.id !== segmentId) return s;
             const next: Segment = { ...s };
@@ -1463,9 +1577,6 @@ export default function App() {
           }),
         };
       }
-      const nextLocks = { ...(p.lockedSegmentIds ?? {}) };
-      if (nextLocked) nextLocks[segmentId] = true;
-      else delete nextLocks[segmentId];
       return { ...p, lockedSegmentIds: nextLocks };
     });
 
@@ -1485,9 +1596,14 @@ export default function App() {
       const trimmed = comment.trim();
 
       updateActiveProject((p) => {
-        if (p.importedFile && Array.isArray(p.structuredSegments)) {
+        const nextComments = { ...(p.segmentComments ?? {}) };
+        if (trimmed) nextComments[segmentId] = trimmed;
+        else delete nextComments[segmentId];
+
+        if (Array.isArray(p.structuredSegments)) {
           return {
             ...p,
+            ...(!p.importedFile ? { segmentComments: nextComments } : {}),
             structuredSegments: p.structuredSegments.map((s) => {
               if (s.id !== segmentId) return s;
               const next: Segment = { ...s };
@@ -1497,9 +1613,6 @@ export default function App() {
             }),
           };
         }
-        const nextComments = { ...(p.segmentComments ?? {}) };
-        if (trimmed) nextComments[segmentId] = trimmed;
-        else delete nextComments[segmentId];
         return { ...p, segmentComments: nextComments };
       });
 
@@ -1511,6 +1624,164 @@ export default function App() {
       );
     }
   );
+
+  // Refresh/clean stale QA findings when segment boundaries/indices change via Split or Merge
+  const syncQaAfterStructuralChange = useCallback(
+    (nextSegments: Segment[], affectedSegmentIds: Set<string>) => {
+      updateActiveQa((prevQa) => {
+        if (!prevQa.hasRunQa) return prevQa;
+        const freshDet = runDeterministicQa(
+          nextSegments,
+          glossaryTerms,
+          qaEditorSettings
+        );
+        const indexById = new Map<string, number>();
+        for (const s of nextSegments) {
+          indexById.set(s.id, s.index);
+        }
+        const survivingAiIssues = prevQa.issues
+          .filter(
+            (issue) =>
+              issue.engine === 'ai' &&
+              !affectedSegmentIds.has(issue.segmentId) &&
+              indexById.has(issue.segmentId)
+          )
+          .map((issue) => ({
+            ...issue,
+            segmentIndex: indexById.get(issue.segmentId)!,
+          }));
+
+        return {
+          ...prevQa,
+          issues: [...freshDet, ...survivingAiIssues],
+        };
+      });
+    },
+    [updateActiveQa, glossaryTerms, qaEditorSettings]
+  );
+
+  const pushSplitMergeUndoSnapshot = useCallback(
+    (projectSnapshot: Project, qaSnapshot: ProjectQaState) => {
+      const stack = undoSnapshotsRef.current[projectSnapshot.id] ?? [];
+      undoSnapshotsRef.current[projectSnapshot.id] = [
+        ...stack.slice(-19),
+        { project: projectSnapshot, qa: qaSnapshot },
+      ];
+    },
+    []
+  );
+
+  const handleUndoSplitMerge = useEventCallback((projectId: string) => {
+    const stack = undoSnapshotsRef.current[projectId];
+    if (!stack || stack.length === 0) return;
+    const snapshot = stack[stack.length - 1];
+    undoSnapshotsRef.current[projectId] = stack.slice(0, -1);
+
+    dirtyProjectIdsRef.current.add(projectId);
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projectId
+          ? { ...snapshot.project, updatedAt: Date.now() }
+          : p
+      )
+    );
+    setQaByProject((prev) => ({
+      ...prev,
+      [projectId]: snapshot.qa,
+    }));
+    showToast('Bölme / birleştirme işlemi geri alındı.', 'info');
+  });
+
+  // Segment Split (Faz 3)
+  const handleSplitSegment = useEventCallback(
+    (
+      segmentId: string,
+      sourceSplitPos: number,
+      targetSplitPos?: number
+    ) => {
+      const idx = segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return;
+      const originalSeg = segments[idx];
+
+      try {
+        const nextSegments = splitSegmentAt(
+          segments,
+          idx,
+          sourceSplitPos,
+          targetSplitPos
+        );
+        const part1 = nextSegments[idx];
+        const part2 = nextSegments[idx + 1];
+        const projId = activeProject.id;
+
+        pushSplitMergeUndoSnapshot(activeProject, activeQa);
+        updateActiveProject((p) =>
+          commitSplitOrMergeToProject(p, nextSegments, [part1.id, part2.id])
+        );
+        syncQaAfterStructuralChange(
+          nextSegments,
+          new Set([originalSeg.id, part1.id, part2.id])
+        );
+        setHighlightedSegmentId(part1.id);
+
+        showToast(
+          `Segment #${originalSeg.index} iki parçaya bölündü (#${part1.index} ve #${part2.index}).`,
+          'success',
+          {
+            label: 'Geri Al',
+            onClick: () => handleUndoSplitMerge(projId),
+          }
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Segment bölünemedi.',
+          'error'
+        );
+      }
+    }
+  );
+
+  // Segment Merge with Next (Faz 3)
+  const handleMergeSegmentWithNext = useEventCallback((segmentId: string) => {
+    const idx = segments.findIndex((s) => s.id === segmentId);
+    if (idx === -1 || idx >= segments.length - 1) return;
+    const segA = segments[idx];
+    const segB = segments[idx + 1];
+
+    try {
+      const nextSegments = mergeSegments(
+        segments,
+        idx,
+        activeProject.importedFile
+      );
+      const merged = nextSegments[idx];
+      const projId = activeProject.id;
+
+      pushSplitMergeUndoSnapshot(activeProject, activeQa);
+      updateActiveProject((p) =>
+        commitSplitOrMergeToProject(p, nextSegments, [merged.id], [segB.id])
+      );
+      syncQaAfterStructuralChange(
+        nextSegments,
+        new Set([segA.id, segB.id, merged.id])
+      );
+      setHighlightedSegmentId(merged.id);
+
+      showToast(
+        `Segment #${segA.index} ve #${segB.index} birleştirildi.`,
+        'success',
+        {
+          label: 'Geri Al',
+          onClick: () => handleUndoSplitMerge(projId),
+        }
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Segmentler birleştirilemedi.',
+        'error'
+      );
+    }
+  });
 
   // Clear target texts + status of every UNLOCKED segment (sources are preserved)
   const handleClearTargets = useEventCallback(() => {
@@ -1662,18 +1933,7 @@ export default function App() {
         seg.id === issue.segmentId ? { ...seg, target: fixText } : seg
       );
 
-      if (activeProject.importedFile) {
-        updateActiveProject((p) => ({
-          ...p,
-          structuredSegments: updatedSegments,
-          targetText: updatedSegments.map((s) => s.target).join('\n'),
-        }));
-      } else {
-        updateActiveProject((p) => ({
-          ...p,
-          targetText: reconstructTargetText(updatedSegments),
-        }));
-      }
+      updateActiveProject((p) => applySegmentsToProject(p, updatedSegments));
 
       setHighlightedSegmentId(issue.segmentId);
       setHighlightToken((t) => t + 1);
@@ -2027,6 +2287,8 @@ export default function App() {
                       onBulkUpdateTargets={handleBulkUpdateTargets}
                       onToggleLockSegment={handleToggleLockSegment}
                       onSetSegmentComment={handleSetSegmentComment}
+                      onSplitSegment={handleSplitSegment}
+                      onMergeSegmentWithNext={handleMergeSegmentWithNext}
                       onClearTargets={handleClearTargets}
                       onResetProject={handleClearAll}
                       issues={activeQa.issues}
@@ -2149,14 +2411,26 @@ export default function App() {
                 sourceText={activeProject.sourceText}
                 targetText={activeProject.targetText}
                 onSourceChange={(val) =>
-                  updateActiveProject((p) => ({ ...p, sourceText: val }))
+                  updateActiveProject((p) => ({
+                    ...p,
+                    sourceText: val,
+                    ...(!p.importedFile ? { structuredSegments: undefined } : {}),
+                  }))
                 }
                 onTargetChange={(val) =>
-                  updateActiveProject((p) => ({ ...p, targetText: val }))
+                  updateActiveProject((p) => ({
+                    ...p,
+                    targetText: val,
+                    ...(!p.importedFile ? { structuredSegments: undefined } : {}),
+                  }))
                 }
                 segmentationMode={activeProject.segmentationMode}
                 onSegmentationModeChange={(mode: SegmentationMode) =>
-                  updateActiveProject((p) => ({ ...p, segmentationMode: mode }))
+                  updateActiveProject((p) => ({
+                    ...p,
+                    segmentationMode: mode,
+                    ...(!p.importedFile ? { structuredSegments: undefined } : {}),
+                  }))
                 }
                 importedFile={activeProject.importedFile}
                 segmentCount={segments.length}
@@ -2247,6 +2521,20 @@ export default function App() {
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
           )}
           <span className="leading-relaxed">{toastState.message}</span>
+          {toastState.action && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = toastState.action?.onClick;
+                setToastState(null);
+                fn?.();
+              }}
+              className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1 text-[11px] font-semibold text-slate-100 transition hover:border-indigo-400/60 hover:bg-indigo-500/25 hover:text-white"
+            >
+              <Undo2 className="h-3 w-3" />
+              <span>{toastState.action.label}</span>
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -59,8 +59,12 @@ export type IssueCategory =
 export type ImportedFileFormat = 'docx' | 'srt' | 'json' | 'xliff';
 
 export interface SegmentMeta {
+  // v1.1.0 Faz 3 — Structural round-trip grouping for split & merged segments
+  exportGroupId?: string;
+  joinWithPrev?: ' ' | '\n';
   // DOCX metadata
   paragraphIndex?: number;
+  consumedParagraphIndices?: number[];
   docxTags?: Record<string, string>; // tagId ("1") -> serialized <w:rPr> XML
   // SRT metadata
   srtIndex?: number;
@@ -74,6 +78,9 @@ export interface SegmentMeta {
   unitId?: string;
   xliffVersion?: '1.2' | '2.0';
   xliffOrderIndex?: number;
+  // PO / key-based unit metadata (structural boundary protection)
+  poMsgId?: string;
+  poContext?: string;
 }
 
 export interface ImportedFileInfo {
@@ -164,6 +171,8 @@ export interface QaEditorSettings {
   autoPropagation: boolean;
   autoPropagationOverwriteConfirmed: boolean;
   autoPropagationConfirm: boolean;
+  // v1.1.0 Faz 2 — Inline AutoSuggest
+  autoSuggestEnabled: boolean;
 }
 
 export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
@@ -180,6 +189,7 @@ export const DEFAULT_QA_EDITOR_SETTINGS: QaEditorSettings = {
   autoPropagation: true,
   autoPropagationOverwriteConfirmed: false,
   autoPropagationConfirm: false,
+  autoSuggestEnabled: true,
 };
 
 export interface Project {

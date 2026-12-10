@@ -68,7 +68,7 @@ export function buildTmxXml(
 <tmx version="1.4">
   <header
     creationtool="LingoGuard"
-    creationtoolversion="1.0.0"
+    creationtoolversion="${__APP_VERSION__}"
     datatype="PlainText"
     segtype="sentence"
     adminlang="en-US"

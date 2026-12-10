@@ -228,7 +228,7 @@ export function buildTbxXml(
         <title>LingoGuard Termbase Export</title>
       </titleStmt>
       <sourceDesc>
-        <p>Exported from LingoGuard v1.0.0</p>
+        <p>Exported from LingoGuard v${__APP_VERSION__}</p>
       </sourceDesc>
     </fileDesc>
   </martifHeader>

@@ -23,47 +23,25 @@ interface GeminiTranslationPayload {
   translation?: string;
 }
 
-export async function preTranslateSegmentWithContext({
-  segments,
-  segmentIndexInList,
+export interface BuildPreTranslatePromptInput {
+  current: Segment;
+  prevSeg: Segment | null;
+  nextSeg: Segment | null;
+  glossaryTerms: GlossaryTerm[];
+  srcLangLabel: string;
+  tgtLangLabel: string;
+  tmHintBlock?: string;
+}
+
+export function buildPreTranslatePrompt({
+  current,
+  prevSeg,
+  nextSeg,
   glossaryTerms,
-  settings,
-  sourceLang,
-  targetLang,
-  signal,
-}: PreTranslateContextOptions): Promise<string> {
-  const apiKey = settings.apiKey.trim();
-  if (!apiKey) {
-    throw new Error(
-      'AI Ön Çeviri için Ayarlar → AI & API sekmesinden geçerli bir Gemini API anahtarı girin.'
-    );
-  }
-
-  const current = segments[segmentIndexInList];
-  if (!current || !current.source.trim()) {
-    return '';
-  }
-
-  const prevSeg = segments[segmentIndexInList - 1] ?? null;
-  const nextSeg = segments[segmentIndexInList + 1] ?? null;
-
-  const srcLangLabel =
-    LANGUAGE_OPTIONS.find((l) => l.code === sourceLang)?.label ?? sourceLang;
-  const tgtLangLabel =
-    LANGUAGE_OPTIONS.find((l) => l.code === targetLang)?.label ?? targetLang;
-
-  // Lookup closest local TM fuzzy match for terminology/style alignment
-  let tmHintBlock = '';
-  try {
-    const tmMatches = await searchTmFuzzy(current.source, 60, 1);
-    if (tmMatches.length > 0) {
-      const best = tmMatches[0];
-      tmHintBlock = `\nEn Yakın Çeviri Belleği (TM) Eşleşmesi (%${best.score} benzerlik):\n- TM Kaynak: "${best.source_text}"\n- TM Çeviri: "${best.target_text}"\n`;
-    }
-  } catch {
-    // ignore TM lookup failure
-  }
-
+  srcLangLabel,
+  tgtLangLabel,
+  tmHintBlock = '',
+}: BuildPreTranslatePromptInput): string {
   const approvedTerms = glossaryTerms.filter(
     (t) => !t.forbidden && t.source.trim() && t.target.trim()
   );
@@ -123,18 +101,76 @@ export async function preTranslateSegmentWithContext({
         )}\n`
       : '';
 
-  const prompt = `Sen profesyonel bir çevirmen ve yerelleştirme uzmanısın.
+  const trimmedComment = current.comment?.trim() ?? '';
+  const commentBlock =
+    trimmedComment.length > 0
+      ? `\nÇevirmen Notu / Bağlam: ${trimmedComment}\n`
+      : '';
+
+  return `Sen profesyonel bir çevirmen ve yerelleştirme uzmanısın.
 Aşağıdaki kaynak metni ${srcLangLabel} dilinden ${tgtLangLabel} diline doğal, doğru ve bağlama uygun şekilde çevir.
 
 Kurallar:
 - Yalnızca hedef çeviriyi üret; açıklama, tırnak veya ekstra not ekleme.
 - Kaynak metindeki tüm etiketleri/yer tutucuları ([1], [/1], {name}, {{var}}, %s, <b>, <i>, \\n vb.) birebir koru.
 - Terimce kurallarına uy ve yasaklı terimleri kesinlikle kullanma.
-${contextBlock}${glossaryBlock}${forbiddenBlock}${tmHintBlock}${tagsBlock}
+${contextBlock}${commentBlock}${glossaryBlock}${forbiddenBlock}${tmHintBlock}${tagsBlock}
 Çevrilecek Kaynak Segment:
 """
 ${current.source}
 """`;
+}
+
+export async function preTranslateSegmentWithContext({
+  segments,
+  segmentIndexInList,
+  glossaryTerms,
+  settings,
+  sourceLang,
+  targetLang,
+  signal,
+}: PreTranslateContextOptions): Promise<string> {
+  const apiKey = settings.apiKey.trim();
+  if (!apiKey) {
+    throw new Error(
+      'AI Ön Çeviri için Ayarlar → AI & API sekmesinden geçerli bir Gemini API anahtarı girin.'
+    );
+  }
+
+  const current = segments[segmentIndexInList];
+  if (!current || !current.source.trim()) {
+    return '';
+  }
+
+  const prevSeg = segments[segmentIndexInList - 1] ?? null;
+  const nextSeg = segments[segmentIndexInList + 1] ?? null;
+
+  const srcLangLabel =
+    LANGUAGE_OPTIONS.find((l) => l.code === sourceLang)?.label ?? sourceLang;
+  const tgtLangLabel =
+    LANGUAGE_OPTIONS.find((l) => l.code === targetLang)?.label ?? targetLang;
+
+  // Lookup closest local TM fuzzy match for terminology/style alignment
+  let tmHintBlock = '';
+  try {
+    const tmMatches = await searchTmFuzzy(current.source, 60, 1);
+    if (tmMatches.length > 0) {
+      const best = tmMatches[0];
+      tmHintBlock = `\nEn Yakın Çeviri Belleği (TM) Eşleşmesi (%${best.score} benzerlik):\n- TM Kaynak: "${best.source_text}"\n- TM Çeviri: "${best.target_text}"\n`;
+    }
+  } catch {
+    // ignore TM lookup failure
+  }
+
+  const prompt = buildPreTranslatePrompt({
+    current,
+    prevSeg,
+    nextSeg,
+    glossaryTerms,
+    srcLangLabel,
+    tgtLangLabel,
+    tmHintBlock,
+  });
 
   const requestBody = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
